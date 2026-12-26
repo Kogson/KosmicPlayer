@@ -1,0 +1,789 @@
+#!/usr/bin/python3
+"""Terminal-style media popup for the COSMIC bar. Running it again closes it.
+
+Keys: space play/pause, n/p next/previous, left/right seek, up/down volume, v or a click on the
+picture switches between video and title, q or Esc quit.
+"""
+import ctypes
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote
+
+import cairo
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell, Pango
+
+from glint import glint, settings
+
+MPRIS = "org.mpris.MediaPlayer2"
+PLAYER = MPRIS + ".Player"
+COVER, CELLS, RADIUS = 128, 34, 10
+VIDEO = 408, 230  # the same as in the browser script
+RATE = 30  # pictures a second at most; twice as many cost Firefox a quarter of a core and showed nothing new
+OPEN, CLOSE, SWITCH = 200, 150, 200  # how long the animations take, in milliseconds
+LETTERS = 24  # of the title that fit
+BAR = 84  # height of the bar (76, the custom size of its right side) plus its gap to the screen edge
+# Where the bar icon was last clicked, as a distance from the right screen edge.
+SPOT = Path(GLib.get_user_cache_dir()) / "now-playing-icon"
+# When each player last moved its position, written by the service now-playing-clock.
+CLOCK = Path(GLib.get_user_runtime_dir()) / "now-playing-clock"
+# The browser script for Violentmonkey that sends the picture of YouTube videos. It also holds the address to listen on.
+SCRIPT = Path(GLib.get_user_data_dir()) / "now-playing/now-playing-video.user.js"
+# shortcut: colours copied from the "Steins Gate Ice" theme, edit them here if the theme changes
+CSS = b"""
+window { background: transparent; }
+#card { background: #0A0E1A; border: 1px solid #4DA6FF; border-radius: 10px; }
+#card.frosted { background: rgba(10, 14, 26, 0.46); }  /* the terminal's: same navy, same see-through */
+#card * { font-family: "DejaVu Sans Mono", monospace; font-size: 13px; color: #E6EAF2; }
+#card .accent { color: #8FC7FF; }
+#card .dim { color: #8A93A8; }
+#card .loading { background: rgba(10, 14, 26, 0.85); border: 1px solid #2A3654; padding: 6px 12px; }
+#cover { border: 1px solid #2A3654; }
+#card button { background: none; border: none; box-shadow: none; padding: 4px 8px; border-radius: 4px; }
+#card button:hover, #card button:focus { background: #8FC7FF; }
+#card button:hover *, #card button:focus * { color: #0A0E1A; }
+"""
+
+
+def clock(us):
+    if us is None:
+        return "--:--"
+    s = max(0, int(us // 1_000_000))
+    return f"{s // 3600}:{s // 60 % 60:02}:{s % 60:02}" if s >= 3600 else f"{s // 60}:{s % 60:02}"
+
+
+def blocks(fraction):
+    full = round(min(1, max(0, fraction)) * CELLS)
+    return "█" * full + "░" * (CELLS - full)
+
+
+def label(text="", *classes):
+    widget = Gtk.Label(label=text, xalign=0)
+    for name in classes:
+        widget.get_style_context().add_class(name)
+    return widget
+
+
+class Bar(Gtk.EventBox):
+    """A row of block characters that can be clicked or dragged. on_change(fraction, released)."""
+
+    def __init__(self, on_change):
+        super().__init__(halign=Gtk.Align.START)
+        self.on_change, self.dragging, self.text = on_change, False, label(blocks(0), "accent")
+        self.add(self.text)
+        mask = Gdk.EventMask
+        self.add_events(mask.BUTTON_PRESS_MASK | mask.BUTTON_RELEASE_MASK | mask.BUTTON1_MOTION_MASK)
+        for signal in ("button-press-event", "button-release-event", "motion-notify-event"):
+            self.connect(signal, self.on_pointer)
+
+    def set(self, fraction):
+        self.text.set_text(blocks(fraction))
+
+    def on_pointer(self, _widget, event):
+        fraction = min(1, max(0, event.x / self.get_allocated_width()))
+        self.dragging = event.type != Gdk.EventType.BUTTON_RELEASE
+        self.set(fraction)
+        self.on_change(fraction, not self.dragging)
+        return True
+
+
+class Media:
+    """The active MPRIS player and the volume of its audio streams."""
+
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.name, self.identity, self.props, self.meta = None, "", {}, {}
+        # The browser script's last report: title, position in seconds, paused, loading or playing, and when it came.
+        self.seen = "", 0, "", 0
+
+    def call(self, name, path, interface, method, args=None):
+        return self.bus.call_sync(name, path, interface, method, args, None, 0, 500, None).unpack()
+
+    def refresh(self):
+        found = []
+        for name in self.call("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "ListNames")[0]:
+            if name.startswith(MPRIS + ".") and not name.endswith(".playerctld"):
+                try:
+                    found.append((name, self.call(name, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties",
+                                                  "GetAll", GLib.Variant("(s)", (PLAYER,)))[0]))
+                except GLib.Error:
+                    pass  # the player quit or is not answering
+        rank = {"Playing": 0, "Paused": 1}
+        # Playing first, then paused; on a tie stay on the current player.
+        found.sort(key=lambda p: (rank.get(p[1].get("PlaybackStatus"), 2), p[0] != self.name))
+        name, self.props = found[0] if found else (None, {})
+        self.meta = self.props.get("Metadata", {})
+        if name != self.name:
+            self.name, self.identity = name, ""
+            if name:
+                try:
+                    self.identity = self.call(name, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get",
+                                              GLib.Variant("(ss)", (MPRIS, "Identity")))[0]
+                except GLib.Error:
+                    self.identity = name.split(".")[3]
+
+    @property
+    def length(self):
+        return int(self.meta.get("mpris:length", 0))
+
+    @property
+    def position(self):
+        """In microseconds, or None if nobody knows.
+
+        When a site repeats a song, Firefox can stay at "Playing" with rate 0 and a position that never moves.
+        The song has then been running since Firefox last moved the position.
+        """
+        title, seconds, state, at = self.seen
+        age = time.monotonic() - at
+        if title and title == self.meta.get("xesam:title") and age < 1.5:
+            return int((seconds + (age if state == "playing" else 0)) * 1_000_000)
+        position = int(self.props.get("Position", 0))
+        frozen = self.props.get("PlaybackStatus") == "Playing" and self.props.get("Rate") == 0
+        if not frozen or not self.name.startswith(MPRIS + ".firefox"):
+            return position
+        try:
+            owner = self.call("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "GetNameOwner",
+                              GLib.Variant("(s)", (self.name,)))[0]
+            moved = json.loads(CLOCK.read_text())[owner]
+        except (GLib.Error, OSError, ValueError, KeyError):
+            return None  # it moved before the service was started
+        return min(self.length, position + int((time.monotonic() - moved) * 1_000_000))
+
+    def do(self, method, args=None):
+        if self.name:
+            self.bus.call(self.name, "/org/mpris/MediaPlayer2", PLAYER, method, args, None, 0, 2000, None, None)
+
+    def seek_to(self, us):
+        if self.length and self.props.get("CanSeek"):
+            track = self.meta.get("mpris:trackid", "/")
+            self.do("SetPosition", GLib.Variant("(ox)", (track, int(min(self.length, max(0, us))))))
+
+    def streams(self):
+        """[(index, volume 0..1)] of the audio streams that belong to this player."""
+        if not self.name:
+            return []
+        pid = self.call("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "GetConnectionUnixProcessID",
+                        GLib.Variant("(s)", (self.name,)))[0]
+        out = subprocess.run(["pactl", "-f", "json", "list", "sink-inputs"], capture_output=True, text=True,
+                             timeout=2, env={**os.environ, "LC_ALL": "C"}).stdout
+        result, who = [], self.identity.lower()
+        for stream in json.loads(out or "[]"):
+            info = stream.get("properties", {})
+            app = info.get("application.name", "").lower()
+            # Flatpak apps report a sandbox process id, so fall back to the name.
+            if info.get("application.process.id") == str(pid) or (app and who and (app in who or who in app)):
+                result.append((stream["index"], max(v["value"] for v in stream["volume"].values()) / 65536))
+        return result
+
+    def set_volume(self, fraction):
+        for index, _ in self.streams():
+            subprocess.run(["pactl", "set-sink-input-volume", str(index), f"{round(fraction * 100)}%"], timeout=2)
+
+
+class WlMessage(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_char_p), ("signature", ctypes.c_char_p), ("types", ctypes.POINTER(ctypes.c_void_p))]
+
+
+class WlInterface(ctypes.Structure):
+    _fields_ = [("name", ctypes.c_char_p), ("version", ctypes.c_int),
+                ("method_count", ctypes.c_int), ("methods", ctypes.POINTER(WlMessage)),
+                ("event_count", ctypes.c_int), ("events", ctypes.POINTER(WlMessage))]
+
+
+def pointer(gobject):
+    get = ctypes.pythonapi.PyCapsule_GetPointer
+    get.restype, get.argtypes = ctypes.c_void_p, (ctypes.py_object, ctypes.c_char_p)
+    return get(gobject.__gpointer__, None)
+
+
+class Blur:
+    """Frosted glass behind parts of a window, like the terminal has.
+
+    GTK 3 cannot ask for it, so this sends the Wayland requests itself (protocol ext-background-effect-v1).
+    shortcut: does not read the "capabilities" event, needed if a desktop offers the protocol without blur.
+    """
+    MANAGER = b"ext_background_effect_manager_v1"
+
+    def __init__(self, display):
+        ptr, u32 = ctypes.c_void_p, ctypes.c_uint32
+        self.gdk, self.wl = ctypes.CDLL("libgdk-3.so.0"), ctypes.CDLL("libwayland-client.so.0")
+        for lib, name, result, *args in (
+                (self.gdk, "gdk_wayland_display_get_wl_display", ptr, ptr),
+                (self.gdk, "gdk_wayland_display_get_wl_compositor", ptr, ptr),
+                (self.gdk, "gdk_wayland_window_get_wl_surface", ptr, ptr),
+                (self.wl, "wl_display_create_queue", ptr, ptr),
+                (self.wl, "wl_display_roundtrip_queue", ctypes.c_int, ptr, ptr),
+                (self.wl, "wl_proxy_create_wrapper", ptr, ptr),
+                (self.wl, "wl_proxy_wrapper_destroy", None, ptr),
+                (self.wl, "wl_proxy_set_queue", None, ptr, ptr),
+                (self.wl, "wl_proxy_get_version", u32, ptr),
+                (self.wl, "wl_proxy_add_listener", ctypes.c_int, ptr, ptr, ptr),
+                (self.wl, "wl_proxy_marshal_array_flags", ptr, ptr, u32, ptr, u32, u32, ptr)):
+            function = getattr(lib, name)
+            function.restype, function.argtypes = result, args
+        self.surface_effect = self.interface(b"ext_background_effect_surface_v1", [
+            (b"destroy", b"", []), (b"set_blur_region", b"?o", [self.builtin("wl_region_interface")])])
+        self.manager_type = self.interface(self.MANAGER, [
+            (b"destroy", b"", []),
+            (b"get_background_effect", b"no",
+             [ctypes.addressof(self.surface_effect), self.builtin("wl_surface_interface")])],
+            [(b"capabilities", b"u", [None])])
+
+        # An own event queue, so GTK's events are left alone.
+        connection = self.gdk.gdk_wayland_display_get_wl_display(pointer(display))
+        self.compositor = self.gdk.gdk_wayland_display_get_wl_compositor(pointer(display))
+        queue, wrapper = self.wl.wl_display_create_queue(connection), self.wl.wl_proxy_create_wrapper(connection)
+        self.wl.wl_proxy_set_queue(wrapper, queue)
+        registry = self.send(wrapper, 1, 0, makes=self.builtin("wl_registry_interface"))
+        self.wl.wl_proxy_wrapper_destroy(wrapper)
+        found = []
+        added = ctypes.CFUNCTYPE(None, ptr, ptr, u32, ctypes.c_char_p, u32)(
+            lambda _data, _registry, number, name, _version: found.append(number) if name == self.MANAGER else None)
+        removed = ctypes.CFUNCTYPE(None, ptr, ptr, u32)(lambda *_: None)
+        self.listener = (ptr * 2)(ctypes.cast(added, ptr), ctypes.cast(removed, ptr)), added, removed
+        self.wl.wl_proxy_add_listener(registry, self.listener[0], None)
+        self.wl.wl_display_roundtrip_queue(connection, queue)
+        self.effect, self.manager = None, None
+        if found:
+            name = ctypes.cast(ctypes.c_char_p(self.MANAGER), ptr).value
+            self.manager = self.send(registry, 0, found[0], name, 1, 0, makes=ctypes.addressof(self.manager_type))
+
+    def builtin(self, name):
+        return ctypes.addressof(WlInterface.in_dll(self.wl, name))
+
+    @staticmethod
+    def interface(name, methods, events=()):
+        def messages(entries):
+            return (WlMessage * len(entries))(*(
+                WlMessage(title, signature, (ctypes.c_void_p * max(1, len(types)))(*types))
+                for title, signature, types in entries))
+        return WlInterface(name, 1, len(methods), messages(methods), len(events), messages(events))
+
+    def send(self, proxy, request, *args, makes=None, version=1, destroy=False):
+        """Send a request; for one that makes an object, pass 0 as its id."""
+        return self.wl.wl_proxy_marshal_array_flags(proxy, request, makes, version, destroy,
+                                                    (ctypes.c_int64 * max(1, len(args)))(*args))
+
+    def set(self, window, rects):
+        """Blur behind these (x, y, width, height), from the next time the window is drawn."""
+        if not self.effect:
+            surface = self.gdk.gdk_wayland_window_get_wl_surface(pointer(window))
+            self.effect = self.send(self.manager, 1, 0, surface, makes=ctypes.addressof(self.surface_effect))
+        version = self.wl.wl_proxy_get_version(self.compositor)
+        region = self.send(self.compositor, 1, 0, makes=self.builtin("wl_region_interface"), version=version)
+        for rect in rects:
+            self.send(region, 1, *rect, version=version)
+        self.send(self.effect, 1, region)
+        self.send(region, 0, version=version, destroy=True)
+
+
+def rounded(x, y, width, height, radius):
+    """A rectangle with round corners as plain ones: the middle, plus a strip for each row of the corners."""
+    rects = [(x, y + radius, width, height - 2 * radius)]
+    for row in range(radius):
+        inset = math.ceil(radius - math.sqrt(radius ** 2 - (radius - row - 0.5) ** 2))
+        rects += [(x + inset, line, width - 2 * inset, 1) for line in (y + row, y + height - 1 - row)]
+    return rects
+
+
+def holyglint_runs():
+    """Whether the desktop is HolyGlint's COSMIC. The normal one has no glint, so the popup gets none there either."""
+    for link in Path("/proc").glob("[0-9]*/exe"):
+        try:
+            exe = os.readlink(link).removesuffix(" (deleted)")  # after an update while it runs
+        except OSError:
+            continue  # ended just now, or belongs to someone else
+        if os.path.basename(exe) == "cosmic-comp" and not exe.startswith("/usr/bin/"):
+            return True
+    return False
+
+
+def picture(data):
+    loader = GdkPixbuf.PixbufLoader()
+    try:
+        loader.write(data)
+    finally:
+        loader.close()
+    return loader.get_pixbuf()
+
+
+def enlarge(image, width, height):
+    """As large as fits into this shape; the browser script sends small videos in their own size."""
+    scale = min(width / image.get_width(), height / image.get_height())
+    if scale <= 1:
+        return image
+    w, h = round(image.get_width() * scale), round(image.get_height() * scale)
+    return image.scale_simple(w, h, GdkPixbuf.InterpType.BILINEAR)
+
+
+def fill(image, width, height):
+    """The middle of the image, as much as fits this shape."""
+    scale = min(image.get_width() / width, image.get_height() / height)
+    w, h = max(1, int(width * scale)), max(1, int(height * scale))
+    part = image.new_subpixbuf((image.get_width() - w) // 2, (image.get_height() - h) // 2, w, h)
+    return part.scale_simple(width, height, GdkPixbuf.InterpType.BILINEAR)
+
+
+def receive_video(wants, show):
+    """Take video pictures from the browser script while the popup is open.
+
+    wants(title, position in seconds, state) tells whether to send pictures of this tab.
+    """
+    try:
+        port, path = re.search(r"POPUP = .http://127\.0\.0\.1:(\d+)(/\w+)", SCRIPT.read_text()).groups()
+    except (OSError, AttributeError):
+        return None  # not set up
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # one connection for all pictures
+        last, at = b"", 0
+
+        def do_POST(self):
+            size = int(self.headers.get("Content-Length") or 0)
+            if self.path != path or not 0 <= size <= 1_000_000:
+                self.close_connection = True
+                self.answer(404)
+                return
+            data = self.rfile.read(size)
+            wanted = wants(unquote(self.headers["X-Title"]), float(self.headers["X-Position"]),
+                           self.headers["X-State"])
+            if wanted and data:
+                # The script sends the next picture after the answer, so this wait sets the pace.
+                time.sleep(max(0, Handler.at + 1 / RATE - time.monotonic()))
+                Handler.at = time.monotonic()
+            if wanted and data and data != Handler.last:
+                Handler.last = data
+                try:
+                    GLib.idle_add(show, enlarge(picture(data), *VIDEO))
+                except GLib.Error:
+                    pass  # a broken picture, the next one follows
+            self.answer(200 if wanted else 404)
+
+        def answer(self, status):
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", int(port)), Handler)
+    except OSError:
+        return None  # the port is taken
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+class Card(Gtk.EventBox):
+    def __init__(self, media):
+        super().__init__(name="card")
+        self.media, self.art_url, self.volume, self.ticks = media, "", None, 0
+        self.blur, self.frosted = Blur(Gdk.Display.get_default()), None
+        if self.blur.manager:
+            self.get_style_context().add_class("frosted")
+            self.connect("draw", self.frost)
+        if holyglint_runs():
+            self.connect_after("draw", self.shine)
+
+        self.prompt = label("", "accent")
+        fade = {"transition_type": Gtk.StackTransitionType.CROSSFADE, "transition_duration": SWITCH}
+        self.cover, self.covered, self.title = Gtk.Stack(**fade), None, None
+        for _ in range(2):  # they take turns, so a new cover fades in over the old one
+            self.cover.add(Gtk.Image(name="cover", width_request=COVER, height_request=COVER))
+        info = Gtk.Grid(column_spacing=12, row_spacing=6, valign=Gtk.Align.CENTER)
+        self.fields = {}
+        for row, key in enumerate(("title", "artist", "album", "status")):
+            info.attach(label(key, "accent"), 0, row, 1, 1)
+            self.fields[key] = label()
+            self.fields[key].set_ellipsize(Pango.EllipsizeMode.END)
+            self.fields[key].set_width_chars(LETTERS)
+            self.fields[key].set_max_width_chars(LETTERS)
+            info.attach(self.fields[key], 1, row, 1, 1)
+        self.info = Gtk.Box(spacing=16)
+        self.info.add(self.switch(self.cover))
+        self.info.add(info)
+        # Not a Gtk.Image: that lays out the whole card again for every picture.
+        self.video, self.picture, self.poster, self.frame_at = Gtk.DrawingArea(), None, None, 0
+        self.video.set_size_request(*VIDEO)
+        self.video.connect("draw", self.draw_video)
+        self.wide = None  # what the user picked with a click: video, title, or None for whatever fits
+        self.top = Gtk.Stack(vhomogeneous=False, interpolate_size=True, **fade)
+        self.top.add(self.info)
+        self.loading, self.opened = False, time.monotonic()
+        self.waiting = label("", "accent", "loading")
+        self.waiting.set_halign(Gtk.Align.CENTER)
+        self.waiting.set_valign(Gtk.Align.CENTER)
+        self.waiting.set_no_show_all(True)
+        view = Gtk.Overlay()
+        view.add(self.video)
+        view.add_overlay(self.waiting)
+        self.view = self.switch(view)
+        self.top.add(self.view)
+        self.top.show_all()  # a stack only switches to children that are shown
+
+        self.seek = Bar(self.on_seek)
+        self.vol = Bar(self.on_volume)
+        self.time, self.percent = label(), label()
+        bars = Gtk.Grid(row_spacing=8)
+        for row, (name, bar, value) in enumerate((("pos", self.seek, self.time), ("vol", self.vol, self.percent))):
+            for column, widget in enumerate((label(name, "accent"), label(" [", "dim"), bar, label("] ", "dim"), value)):
+                bars.attach(widget, column, row, 1, 1)
+
+        buttons = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+        self.play = self.button("[ > ]", "Play or pause", "PlayPause")
+        for widget in (self.button("[ |<< ]", "Previous", "Previous"), self.play, self.button("[ >>| ]", "Next", "Next")):
+            buttons.add(widget)
+
+        # GTK event boxes ignore CSS padding, so the space around the edges is set here.
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, border_width=18)
+        for widget in (self.prompt, self.top, bars, buttons,
+                       label("space play · n/p skip · ←/→ seek · ↑/↓ vol · q quit", "dim")):
+            box.add(widget)
+        self.add(box)
+        self.server = None
+        self.tick()
+
+    def switch(self, image):
+        box = Gtk.EventBox(tooltip_text="Click or press v to switch between video and title")
+        box.add(image)
+        box.connect("button-press-event", lambda *_: self.toggle())
+        return box
+
+    def toggle(self):
+        self.wide = self.top.get_visible_child() is self.info
+        self.show_view()
+        return True
+
+    def show_view(self):
+        """The video for YouTube, even while it loads. The title for everything else, or if the script is missing."""
+        now, media = time.monotonic(), self.media
+        _title, _position, state, at = media.seen
+        video = "youtube.com/" in media.meta.get("xesam:url", "") and (at > 0 or now - self.opened < 5)
+        if not video and self.poster and self.picture is not self.poster:
+            self.set_picture(self.poster)
+        # Firefox calls a new video paused while it loads. While the whole page loads, the script does not report.
+        silent = now - at > 1.5
+        loading = video and (media.props.get("PlaybackStatus") == "Playing" if silent else state == "loading")
+        if loading and not self.loading:
+            GLib.timeout_add(120, self.animate, 0)
+        if loading != self.loading:
+            self.loading = loading
+            self.waiting.set_visible(loading)
+            self.video.queue_draw()
+        self.top.set_visible_child(self.view if (video if self.wide is None else self.wide) else self.info)
+
+    def animate(self, step):
+        self.waiting.set_text("loading [" + "".join("█" if (cell - step) % 12 < 3 else "░" for cell in range(12)) + "]")
+        if self.loading:
+            GLib.timeout_add(120, self.animate, step + 1)
+        return False
+
+    def wants(self, title, position, state):
+        """Called from the thread that receives the video."""
+        if not title or title != self.media.meta.get("xesam:title"):
+            return False
+        self.media.seen = title, position, state, time.monotonic()
+        return self.wide is not False
+
+    def button(self, text, name, method):
+        widget = Gtk.Button(label=text, can_focus=False, tooltip_text=name)
+        widget.get_accessible().set_name(name)
+        widget.connect("clicked", lambda _: self.press(method))
+        return widget
+
+    def frost(self, *_):
+        """Keep the blur exactly behind the card. Asked for while drawing, so both reach the screen together."""
+        area = self.get_allocation()
+        spot = area.x, area.y, area.width, area.height
+        if spot != self.frosted:
+            self.frosted = spot
+            self.blur.set(self.get_toplevel().get_window(), rounded(*spot, RADIUS))
+        return False
+
+    def shine(self, _widget, cr):
+        """White glint on the outline, the same one the windows and the bar have."""
+        area, window, look = self.get_allocation(), self.get_toplevel(), settings()
+        screen = self.get_display().get_monitor_at_window(window.get_window()).get_geometry()
+        edge = GtkLayerShell.Edge
+        left = screen.width - GtkLayerShell.get_margin(window, edge.RIGHT) - area.width
+        top = screen.height - GtkLayerShell.get_margin(window, edge.BOTTOM) - window.get_allocated_height()
+        light = screen.width * look["light"][0] - left, screen.height * look["light"][1] - top
+        glint(cr, 0, 0, area.width, area.height, RADIUS, *light, look)
+        return False
+
+    def press(self, method):
+        self.media.do(method)
+        GLib.timeout_add(150, lambda: self.tick() and False)
+
+    def on_seek(self, fraction, released):
+        self.time.set_text(f"{clock(fraction * self.media.length)}/{clock(self.media.length)}")
+        if released:
+            self.media.seek_to(fraction * self.media.length)
+
+    def on_volume(self, fraction, _released=True):
+        if self.volume is not None:
+            self.volume = fraction
+            self.percent.set_text(f"{round(fraction * 100)}%")
+            self.media.set_volume(fraction)
+
+    def tick(self):
+        media, meta = self.media, None
+        try:
+            media.refresh()
+            meta = media.meta
+            streams = media.streams()
+        except (GLib.Error, OSError, ValueError, subprocess.SubprocessError):
+            streams = []
+        self.server = self.server or receive_video(self.wants, self.show_frame)  # again if the address was taken
+        self.ticks += 1
+        who = media.identity.lower() or "none"
+        self.prompt.set_text(f"❯ now-playing --from {who} {'█' if self.ticks % 2 else ' '}")
+        playing = media.props.get("PlaybackStatus") == "Playing"
+        artists = (meta or {}).get("xesam:artist") or []
+        for key, value in (("title", (meta or {}).get("xesam:title") or ("unknown" if media.name else "nothing is playing")),
+                           ("artist", ", ".join([artists] if isinstance(artists, str) else artists) or "-"),
+                           ("album", (meta or {}).get("xesam:album") or "-"),
+                           ("status", media.props.get("PlaybackStatus", "stopped").lower())):
+            self.fields[key].set_tooltip_text(value)
+            if key != "title":
+                self.fields[key].set_text(value)
+            elif value != self.title:
+                self.title = value
+                self.type_title(value, 0 if self.get_settings().props.gtk_enable_animations else LETTERS)
+        self.play.set_label("[ || ]" if playing else "[ > ]")
+        if not self.seek.dragging:
+            position = media.position
+            self.seek.set((position or 0) / media.length if media.length else 0)
+            self.time.set_text(f"{clock(position)}/{clock(media.length)}" if media.length else "live" if playing else "-")
+        if not self.vol.dragging:
+            self.volume = min(1, streams[0][1]) if streams else None
+            self.vol.set(self.volume or 0)
+            # Many apps only have an audio stream, and so a volume, while they play.
+            self.percent.set_text("-" if self.volume is None else f"{round(self.volume * 100)}%")
+        self.load_cover((meta or {}).get("mpris:artUrl"))
+        self.show_view()
+        return True
+
+    def type_title(self, title, count):
+        """Letter by letter, like in a terminal, for as long as it is still the title."""
+        if title == self.title:
+            typing = count < min(len(title), LETTERS)
+            self.fields["title"].set_text(title[:count] + "█" if typing else title)
+            if typing:
+                GLib.timeout_add(20, self.type_title, title, count + 1)
+        return False
+
+    def show_frame(self, image):
+        self.frame_at = time.monotonic()
+        self.set_picture(image)
+        self.show_view()
+
+    def set_picture(self, image):
+        self.picture = image
+        self.video.queue_draw()
+
+    def draw_video(self, widget, cr):
+        if self.picture:
+            x = (widget.get_allocated_width() - self.picture.get_width()) // 2
+            y = (widget.get_allocated_height() - self.picture.get_height()) // 2
+            Gdk.cairo_set_source_pixbuf(cr, self.picture, x, y)
+            cr.paint_with_alpha(0.5 if self.loading else 1)
+
+    def load_cover(self, url):
+        if url == self.art_url:
+            return
+        self.art_url = url
+        if url and url.split(":")[0] in ("http", "https", "file", "data"):
+            threading.Thread(target=self.fetch_cover, args=(url,), daemon=True).start()
+            GLib.timeout_add(400, self.no_cover, url)  # most covers are here sooner and fade in over the old one
+        else:
+            self.no_cover(url)
+
+    def no_cover(self, url):
+        if url == self.art_url and url != self.covered:
+            self.next_cover().set_from_icon_name("audio-x-generic-symbolic", Gtk.IconSize.DIALOG)
+        return False
+
+    def next_cover(self):
+        shown = self.cover.get_visible_child()
+        image = next(image for image in self.cover.get_children() if image is not shown)
+        self.cover.set_visible_child(image)
+        return image
+
+    def fetch_cover(self, url):
+        try:
+            with urllib.request.urlopen(url, timeout=8) as reply:
+                data = reply.read(10_000_000)
+        except (OSError, ValueError):
+            return
+        GLib.idle_add(self.show_cover, url, data)
+
+    def show_cover(self, url, data):
+        if url != self.art_url:
+            return  # the song changed while the cover was loading
+        try:
+            image = picture(data)
+        except GLib.Error:
+            return
+        self.covered = url
+        self.next_cover().set_from_pixbuf(fill(image, COVER, COVER))
+        self.poster = fill(image, *VIDEO)  # for when there is no picture of a video
+        if not self.picture or time.monotonic() - self.frame_at > 0.5:
+            self.set_picture(self.poster)
+
+    def key(self, event):
+        name = Gdk.keyval_name(event.keyval)
+        if name in ("Escape", "q"):
+            return False
+        if name in ("space", "n", "p"):
+            self.press({"space": "PlayPause", "n": "Next", "p": "Previous"}[name])
+        elif name == "v":
+            self.toggle()
+        elif name in ("Left", "Right"):
+            position = self.media.position
+            if position is not None:
+                self.media.seek_to(position + (5_000_000 if name == "Right" else -5_000_000))
+                self.tick()
+        elif name in ("Up", "Down") and self.volume is not None:
+            volume = min(1, max(0, self.volume + (0.05 if name == "Up" else -0.05)))
+            self.vol.set(volume)
+            self.on_volume(volume)
+        return True
+
+
+def style():
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="local.kogson.NowPlaying")
+        self.window, self.card, self.spot, self.located = None, None, 390, False
+
+    def do_activate(self):
+        if self.window:  # started a second time: close, or open again if it was just closing
+            self.reveal(not self.sheet.get_reveal_child())
+            return
+        style()
+        edge = GtkLayerShell.Edge
+        # A see-through window over the whole screen, so a click anywhere outside the card closes it. It also has the
+        # keyboard. The card has its own window, shown after it and so above it: GTK needs a new drawing buffer for
+        # every picture of a video, and one as large as the screen costs a third of a processor core.
+        self.window = window = self.overlay(edge.TOP, edge.BOTTOM, edge.LEFT, edge.RIGHT)
+        self.popup = popup = self.overlay(edge.BOTTOM, edge.RIGHT)
+        popup.set_resizable(False)  # always as large as the card
+        self.card = card = Card(Media())
+        self.sheet = sheet = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP)
+        sheet.add(card)
+        sheet.set_size_request(card.get_preferred_width()[1], 1)  # GTK makes an empty window 200 pixels tall
+        popup.add(sheet)
+        sheet.show_all()
+        sheet.connect("size-allocate", lambda _, area: card.set_opacity(
+            min(1, area.height / card.get_preferred_height()[1])))
+        sheet.connect("notify::child-revealed", lambda *_:
+                      sheet.get_reveal_child() or sheet.get_child_revealed() or self.quit())
+        self.half = card.get_preferred_width()[1] // 2
+        try:
+            self.spot = int(SPOT.read_text())
+        except (OSError, ValueError):
+            pass  # first run, start from the estimate
+        self.place()
+        GtkLayerShell.set_margin(popup, edge.BOTTOM, BAR + 8)
+        window.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK)
+        window.connect("enter-notify-event", self.on_enter)
+        window.connect("button-press-event", lambda *_: self.reveal(False))
+        window.connect("key-press-event", lambda _, event: card.key(event) or self.reveal(False) or True)
+        window.show()
+        popup.show()
+        self.reveal(True)
+        GLib.timeout_add(500, card.tick)
+
+    def reveal(self, show):
+        """Slide the card up from the bar, or back down and quit. Clicks and keys get through as soon as it closes."""
+        self.window.input_shape_combine_region(None if show else cairo.Region())
+        mode = GtkLayerShell.KeyboardMode
+        GtkLayerShell.set_keyboard_mode(self.window, mode.EXCLUSIVE if show else mode.NONE)
+        self.sheet.set_transition_duration(OPEN if show else CLOSE)
+        self.sheet.set_reveal_child(show)
+
+    def overlay(self, *edges):
+        """A see-through window above all others, attached to these edges of the screen."""
+        window = Gtk.ApplicationWindow(application=self)
+        window.set_visual(window.get_screen().get_rgba_visual())
+        GtkLayerShell.init_for_window(window)
+        GtkLayerShell.set_namespace(window, "now-playing")
+        GtkLayerShell.set_layer(window, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_exclusive_zone(window, -1)
+        for edge in edges:
+            GtkLayerShell.set_anchor(window, edge, True)
+        return window
+
+    def place(self):
+        GtkLayerShell.set_margin(self.popup, GtkLayerShell.Edge.RIGHT, max(16, self.spot - self.half))
+
+    def on_enter(self, window, event):
+        """The mouse position only arrives once it moves, right after the click on the bar icon."""
+        spot = round(window.get_allocated_width() - event.x)
+        on_bar = event.y > window.get_allocated_height() - BAR
+        # Less than half an icon away is the same spot, so the popup does not wander with every click.
+        if not self.located and on_bar and abs(spot - self.spot) > 28:
+            self.spot = spot
+            SPOT.write_text(str(spot))
+            self.place()
+        self.located = True
+
+
+if __name__ == "__main__":
+    if "--check" in sys.argv:
+        assert (clock(96_000_000), clock(3_725_000_000), clock(-5)) == ("1:36", "1:02:05", "0:00")
+        assert clock(None) == "--:--"
+        assert blocks(0) == "░" * CELLS and blocks(2) == "█" * CELLS and len(blocks(0.5)) == CELLS
+        strips = rounded(5, 5, 60, 40, RADIUS)
+        assert sorted(y for _, top, _, h in strips for y in range(top, top + h)) == list(range(5, 45))  # no gap, no overlap
+        assert all(5 <= x and x + w <= 65 and w > 40 for x, _, w, _ in strips)
+        wide = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 400, 100)
+        for image in (wide, wide.scale_simple(1, 300, 0)):
+            assert (fill(image, *VIDEO).get_width(), fill(image, *VIDEO).get_height()) == VIDEO
+        for size, result in (((256, 144), (408, 230)), ((144, 144), (230, 230)), ((408, 100), (408, 100))):
+            image = enlarge(GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, *size), *VIDEO)
+            assert (image.get_width(), image.get_height()) == result
+        # Only the browser script's secret address and the tab that is playing get through.
+        SCRIPT, shown = Path(GLib.get_user_runtime_dir()) / "now-playing-check", []
+        SCRIPT.write_text('POPUP = "http://127.0.0.1:27816/secret"')
+        assert receive_video(lambda *report: report == ("ä song", 1.5, "playing"), shown.append)
+        SCRIPT.unlink()
+        jpeg = wide.save_to_bufferv("jpeg", [], [])[1]
+
+        def post(path, title, data):
+            request = urllib.request.Request("http://127.0.0.1:27816" + path, data, 
+                                             {"X-Title": quote(title), "X-Position": "1.5", "X-State": "playing"})
+            try:
+                return urllib.request.urlopen(request, timeout=2).status
+            except urllib.error.HTTPError as error:
+                return error.code
+            except OSError:
+                return 404  # it hung up instead of taking so much data
+        assert (post("/secret", "ä song", b""), post("/secret", "ä song", b"broken"), post("/secret", "ä song", jpeg)) == (200,) * 3
+        assert (post("/guess", "ä song", jpeg), post("/secret", "other", jpeg), post("/secret", "ä song", bytes(1_000_001))) == (404,) * 3
+        while GLib.MainContext.default().iteration(False):
+            pass
+        assert len(shown) == 1
+        print("ok")
+    else:
+        App().run()

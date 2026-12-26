@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Now Playing Button
+Comment=Opens the media popup
+Exec=cosmic-panel-button local.kogson.NowPlaying
+Icon=audio-x-generic-symbolic
+Terminal=false
+NoDisplay=true
+X-CosmicApplet=true

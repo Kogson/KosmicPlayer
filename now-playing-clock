@@ -1,0 +1,25 @@
+#!/usr/bin/python3
+"""Notes when each media player last moved its position, for now-playing.
+
+Players announce that once, as a signal, so something has to listen before the popup is opened.
+"""
+import json
+import os
+import time
+
+from gi.repository import Gio, GLib
+
+FILE = os.path.join(GLib.get_user_runtime_dir(), "now-playing-clock")
+moved = {}
+
+
+def on_seeked(_bus, sender, *_):
+    moved[sender] = time.monotonic()
+    with open(FILE + ".new", "w") as file:
+        json.dump(moved, file)
+    os.replace(FILE + ".new", FILE)
+
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+bus.signal_subscribe(None, "org.mpris.MediaPlayer2.Player", "Seeked", "/org/mpris/MediaPlayer2", None, 0, on_seeked)
+GLib.MainLoop().run()

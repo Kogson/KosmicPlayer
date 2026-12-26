@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Now Playing
+Comment=Terminal-style media popup
+Exec=env -u WAYLAND_SOCKET @HOME@/.local/bin/now-playing
+Icon=audio-x-generic-symbolic
+Terminal=false
