@@ -30,7 +30,8 @@ from glint import glint, settings
 
 MPRIS = "org.mpris.MediaPlayer2"
 PLAYER = MPRIS + ".Player"
-COVER, CELLS, RADIUS = 128, 34, 10
+COVER, RADIUS = 128, 10
+CELLS = 27  # of a bar; leaves room for 10:00:00 on both sides, so the bars stay in the middle
 VIDEO = 408, 230  # the same as in the browser script
 RATE = 30  # pictures a second at most; twice as many cost Firefox a quarter of a core and showed nothing new
 OPEN, CLOSE, SWITCH = 200, 150, 200  # how long the animations take, in milliseconds
@@ -482,11 +483,18 @@ class Card(Gtk.EventBox):
 
         self.seek = Bar(self.on_seek)
         self.vol = Bar(self.on_volume)
-        self.time, self.percent = label(), label()
-        bars = Gtk.Grid(row_spacing=8)
-        for row, (name, bar, value) in enumerate((("pos", self.seek, self.time), ("vol", self.vol, self.percent))):
-            for column, widget in enumerate((label(name, "accent"), label(" [", "dim"), bar, label("] ", "dim"), value)):
-                bars.attach(widget, column, row, 1, 1)
+        self.time, self.total, self.percent = label(), label(), label()
+        bars = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for name, left, bar, right in (("Time", self.time, self.seek, self.total), ("Volume", label(), self.vol, self.percent)):
+            row, middle, letter = Gtk.Box(spacing=8), Gtk.Box(), label(name[0], "accent")
+            letter.set_tooltip_text(name)
+            for widget in (label("[", "dim"), bar, label("]", "dim")):
+                middle.add(widget)
+            row.add(letter)
+            row.add(left)
+            row.set_center_widget(middle)
+            row.pack_end(right, False, False, 0)
+            bars.add(row)
 
         buttons = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
         self.play = self.button("[ > ]", "Play or pause", "PlayPause")
@@ -582,7 +590,7 @@ class Card(Gtk.EventBox):
         GLib.timeout_add(150, lambda: self.tick() and False)
 
     def on_seek(self, fraction, released):
-        self.time.set_text(f"{clock(fraction * self.media.length)}/{clock(self.media.length)}")
+        self.time.set_text(clock(fraction * self.media.length))
         if released:
             self.media.seek_to(fraction * self.media.length)
 
@@ -617,7 +625,8 @@ class Card(Gtk.EventBox):
         if not self.seek.dragging:
             position = media.position
             self.seek.set((position or 0) / media.length if media.length else 0)
-            self.time.set_text(f"{clock(position)}/{clock(media.length)}" if media.length else "live" if playing else "-")
+            self.time.set_text(clock(position) if media.length else "")
+            self.total.set_text(clock(media.length) if media.length else "live" if playing else "-")
         if not self.vol.dragging:
             self.volume = min(1, streams[0][1]) if streams else None
             self.vol.set(self.volume or 0)
