@@ -178,6 +178,11 @@ class Media:
                     self.identity = name.split(".")[3]
 
     @property
+    def idle(self):
+        """Whether nothing is playing, not even paused."""
+        return self.props.get("PlaybackStatus") not in ("Playing", "Paused")
+
+    @property
     def length(self):
         return int(self.meta.get("mpris:length", 0))
 
@@ -443,7 +448,7 @@ class Card(Gtk.EventBox):
 
         self.prompt = label("", "accent")
         fade = {"transition_type": Gtk.StackTransitionType.CROSSFADE, "transition_duration": SWITCH}
-        self.cover, self.covered = Gtk.Stack(**fade), None
+        self.cover, self.covered = Gtk.Stack(**fade), ""
         for _ in range(2):  # they take turns, so a new cover fades in over the old one
             self.cover.add(Gtk.Image(name="cover", width_request=COVER, height_request=COVER))
         info = Gtk.Grid(column_spacing=12, row_spacing=6, valign=Gtk.Align.CENTER)
@@ -507,6 +512,8 @@ class Card(Gtk.EventBox):
         return box
 
     def toggle(self):
+        if self.media.idle:
+            return True  # there is no video to switch to
         self.wide = self.top.get_visible_child() is self.info
         self.show_view()
         return True
@@ -527,7 +534,9 @@ class Card(Gtk.EventBox):
             self.loading = loading
             self.waiting.set_visible(loading)
             self.video.queue_draw()
-        self.top.set_visible_child(self.view if (video if self.wide is None else self.wide) else self.info)
+        wide = video if self.wide is None else self.wide
+        self.top.set_visible_child(self.view if wide and not media.idle else self.info)
+        self.cover.get_parent().set_has_tooltip(not media.idle)
 
     def animate(self, step):
         self.waiting.set_text("loading [" + "".join("█" if (cell - step) % 12 < 3 else "░" for cell in range(12)) + "]")
