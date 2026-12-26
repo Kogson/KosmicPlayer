@@ -31,7 +31,7 @@ from glint import glint, settings
 MPRIS = "org.mpris.MediaPlayer2"
 PLAYER = MPRIS + ".Player"
 COVER, RADIUS = 128, 10
-CELLS = 27  # of a bar; leaves room for 10:00:00 on both sides, so the bars stay in the middle
+CELLS = 33  # of a bar; as many as fit between two times like 59:59
 VIDEO = 408, 230  # the same as in the browser script
 RATE = 30  # pictures a second at most; twice as many cost Firefox a quarter of a core and showed nothing new
 OPEN, CLOSE, SWITCH = 200, 150, 200  # how long the animations take, in milliseconds
@@ -69,9 +69,9 @@ def clock(us):
     return f"{s // 3600}:{s // 60 % 60:02}:{s % 60:02}" if s >= 3600 else f"{s // 60}:{s % 60:02}"
 
 
-def blocks(fraction):
-    full = round(min(1, max(0, fraction)) * CELLS)
-    return "█" * full + "░" * (CELLS - full)
+def blocks(fraction, cells=CELLS):
+    full = round(min(1, max(0, fraction)) * cells)
+    return "█" * full + "░" * (cells - full)
 
 
 def label(text="", *classes):
@@ -126,6 +126,7 @@ class Bar(Gtk.EventBox):
     def __init__(self, on_change):
         super().__init__(halign=Gtk.Align.START)
         self.on_change, self.dragging, self.text = on_change, False, label(blocks(0), "accent")
+        self.cells = CELLS
         self.add(self.text)
         mask = Gdk.EventMask
         self.add_events(mask.BUTTON_PRESS_MASK | mask.BUTTON_RELEASE_MASK | mask.BUTTON1_MOTION_MASK)
@@ -133,7 +134,7 @@ class Bar(Gtk.EventBox):
             self.connect(signal, self.on_pointer)
 
     def set(self, fraction):
-        self.text.set_text(blocks(fraction))
+        self.text.set_text(blocks(fraction, self.cells))
 
     def on_pointer(self, _widget, event):
         fraction = min(1, max(0, event.x / self.get_allocated_width()))
@@ -622,6 +623,8 @@ class Card(Gtk.EventBox):
             self.fields[key].set_tooltip_text(value)
             self.fields[key].set_text(value)
         self.play.set_label("[ || ]" if playing else "[ > ]")
+        # A longer time takes the same room on both sides, so the bars stay in the middle.
+        self.seek.cells = self.vol.cells = CELLS - 2 * max(0, len(clock(media.length)) - len("59:59"))
         if not self.seek.dragging:
             position = media.position
             self.seek.set((position or 0) / media.length if media.length else 0)
