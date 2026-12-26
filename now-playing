@@ -34,7 +34,9 @@ COVER, CELLS, RADIUS = 128, 34, 10
 VIDEO = 408, 230  # the same as in the browser script
 RATE = 30  # pictures a second at most; twice as many cost Firefox a quarter of a core and showed nothing new
 OPEN, CLOSE, SWITCH = 200, 150, 200  # how long the animations take, in milliseconds
-LETTERS = 24  # of the title that fit
+LETTERS = 24  # of title, artist and album that fit; longer ones run past
+STEP, PAUSE = 25, 80  # milliseconds for each pixel they move, and how many of these steps they rest at the start
+GAP = "   ·   "  # between the end and the start that follows it
 BAR = 84  # height of the bar (76, the custom size of its right side) plus its gap to the screen edge
 # Where the bar icon was last clicked, as a distance from the right screen edge.
 SPOT = Path(GLib.get_user_cache_dir()) / "now-playing-icon"
@@ -52,6 +54,7 @@ window { background: transparent; }
 #card .dim { color: #8A93A8; }
 #card .loading { background: rgba(10, 14, 26, 0.85); border: 1px solid #2A3654; padding: 6px 12px; }
 #cover { border: 1px solid #2A3654; }
+#card undershoot, #card overshoot { background: none; }  /* no lines where a long title is cut off */
 #card button { background: none; border: none; box-shadow: none; padding: 4px 8px; border-radius: 4px; }
 #card button:hover, #card button:focus { background: #8FC7FF; }
 #card button:hover *, #card button:focus * { color: #0A0E1A; }
@@ -75,6 +78,45 @@ def label(text="", *classes):
     for name in classes:
         widget.get_style_context().add_class(name)
     return widget
+
+
+class Scroll(Gtk.ScrolledWindow):
+    """A line of text that runs past in a loop if it is too long.
+
+    The text is there twice, so after one length it can jump back to the start without anyone seeing it.
+    shortcut: always runs to the left, turn it around if Arabic or Hebrew titles matter.
+    """
+
+    def __init__(self):
+        super().__init__(can_focus=False)
+        self.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
+        self.text, self.label, self.timer, self.at, self.turn = None, label(), 0, 0, 0
+        self.add(self.label)
+
+    def width(self, text):
+        return self.label.create_pango_layout(text).get_pixel_size()[0]
+
+    def set_text(self, text):
+        if text == self.text:
+            return
+        self.text = text
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        moves = self.width(text) > self.width("0" * LETTERS) and self.get_settings().props.gtk_enable_animations
+        self.label.set_text(text + GAP + text if moves else text)
+        self.label.get_accessible().set_name(text)
+        self.label.set_ellipsize(Pango.EllipsizeMode.NONE if moves else Pango.EllipsizeMode.END)
+        self.get_hadjustment().set_value(0)
+        if moves:
+            self.at, self.turn = -PAUSE, self.width(text + GAP)
+            self.timer = GLib.timeout_add(STEP, self.step)
+
+    def step(self):
+        if self.get_mapped():  # not while the video is shown instead
+            self.at = self.at + 1 if self.at + 1 < self.turn else -PAUSE
+            self.get_hadjustment().set_value(max(0, self.at))
+        return True
 
 
 class Bar(Gtk.EventBox):
@@ -401,18 +443,16 @@ class Card(Gtk.EventBox):
 
         self.prompt = label("", "accent")
         fade = {"transition_type": Gtk.StackTransitionType.CROSSFADE, "transition_duration": SWITCH}
-        self.cover, self.covered, self.title = Gtk.Stack(**fade), None, None
+        self.cover, self.covered = Gtk.Stack(**fade), None
         for _ in range(2):  # they take turns, so a new cover fades in over the old one
             self.cover.add(Gtk.Image(name="cover", width_request=COVER, height_request=COVER))
         info = Gtk.Grid(column_spacing=12, row_spacing=6, valign=Gtk.Align.CENTER)
         self.fields = {}
         for row, key in enumerate(("title", "artist", "album", "status")):
             info.attach(label(key, "accent"), 0, row, 1, 1)
-            self.fields[key] = label()
-            self.fields[key].set_ellipsize(Pango.EllipsizeMode.END)
-            self.fields[key].set_width_chars(LETTERS)
-            self.fields[key].set_max_width_chars(LETTERS)
+            self.fields[key] = label() if key == "status" else Scroll()
             info.attach(self.fields[key], 1, row, 1, 1)
+        self.fields["status"].set_width_chars(LETTERS)  # and so the others are as wide too
         self.info = Gtk.Box(spacing=16)
         self.info.add(self.switch(self.cover))
         self.info.add(info)
@@ -455,7 +495,10 @@ class Card(Gtk.EventBox):
             box.add(widget)
         self.add(box)
         self.server = None
+        self.typed = 2 if self.get_settings().props.gtk_enable_animations else None  # letters so far, None for all
         self.tick()
+        if self.typed:
+            GLib.timeout_add(20, self.type_prompt)
 
     def switch(self, image):
         box = Gtk.EventBox(tooltip_text="Click or press v to switch between video and title")
@@ -551,7 +594,8 @@ class Card(Gtk.EventBox):
         self.server = self.server or receive_video(self.wants, self.show_frame)  # again if the address was taken
         self.ticks += 1
         who = media.identity.lower() or "none"
-        self.prompt.set_text(f"❯ now-playing --from {who} {'█' if self.ticks % 2 else ' '}")
+        self.command = f"❯ now-playing --from {who} "
+        self.show_prompt()
         playing = media.props.get("PlaybackStatus") == "Playing"
         artists = (meta or {}).get("xesam:artist") or []
         for key, value in (("title", (meta or {}).get("xesam:title") or ("unknown" if media.name else "nothing is playing")),
@@ -559,11 +603,7 @@ class Card(Gtk.EventBox):
                            ("album", (meta or {}).get("xesam:album") or "-"),
                            ("status", media.props.get("PlaybackStatus", "stopped").lower())):
             self.fields[key].set_tooltip_text(value)
-            if key != "title":
-                self.fields[key].set_text(value)
-            elif value != self.title:
-                self.title = value
-                self.type_title(value, 0 if self.get_settings().props.gtk_enable_animations else LETTERS)
+            self.fields[key].set_text(value)
         self.play.set_label("[ || ]" if playing else "[ > ]")
         if not self.seek.dragging:
             position = media.position
@@ -578,14 +618,14 @@ class Card(Gtk.EventBox):
         self.show_view()
         return True
 
-    def type_title(self, title, count):
-        """Letter by letter, like in a terminal, for as long as it is still the title."""
-        if title == self.title:
-            typing = count < min(len(title), LETTERS)
-            self.fields["title"].set_text(title[:count] + "█" if typing else title)
-            if typing:
-                GLib.timeout_add(20, self.type_title, title, count + 1)
-        return False
+    def show_prompt(self):
+        self.prompt.set_text(self.command[:self.typed] + ("█" if self.typed or self.ticks % 2 else " "))
+
+    def type_prompt(self):
+        """Letter by letter when the popup opens, like in a terminal."""
+        self.typed = self.typed + 1 if self.typed + 1 < len(self.command) else None
+        self.show_prompt()
+        return self.typed is not None
 
     def show_frame(self, image):
         self.frame_at = time.monotonic()
@@ -763,6 +803,16 @@ if __name__ == "__main__":
         for size, result in (((256, 144), (408, 230)), ((144, 144), (230, 230)), ((408, 100), (408, 100))):
             image = enlarge(GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, *size), *VIDEO)
             assert (image.get_width(), image.get_height()) == result
+        Gtk.Settings.get_default().props.gtk_enable_animations = True
+        line = Scroll()
+        line.set_text("short")
+        assert not line.timer and line.label.get_text() == "short"
+        line.set_text("too long " * 9)
+        assert line.timer and line.turn > line.width("too long " * 9)
+        line.get_mapped, line.at = lambda: True, line.turn - 2
+        assert line.step() and line.at == line.turn - 1 and line.step() and line.at == -PAUSE  # around once, and again
+        line.set_text("short")
+        assert not line.timer and line.label.get_text() == "short"
         # Only the browser script's secret address and the tab that is playing get through.
         SCRIPT, shown = Path(GLib.get_user_runtime_dir()) / "now-playing-check", []
         SCRIPT.write_text('POPUP = "http://127.0.0.1:27816/secret"')
