@@ -486,12 +486,14 @@ class Card(Gtk.EventBox):
         self.vol = Bar(self.on_volume)
         self.time, self.total, self.percent = label(), label(), label()
         bars = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        for name, left, bar, right in (("Time", self.time, self.seek, self.total), ("Volume", label(), self.vol, self.percent)):
-            row, middle, letter = Gtk.Box(spacing=8), Gtk.Box(), label(name[0], "accent")
-            letter.set_tooltip_text(name)
+        self.name = label("Time", "accent")
+        self.name.set_tooltip_text("Time")
+        for name, left, bar, right in ((self.name, self.time, self.seek, self.total),
+                                       (label("Volume", "accent"), label(), self.vol, self.percent)):
+            row, middle = Gtk.Box(spacing=8), Gtk.Box()
             for widget in (label("[", "dim"), bar, label("]", "dim")):
                 middle.add(widget)
-            row.add(letter)
+            row.add(name)
             row.add(left)
             row.set_center_widget(middle)
             row.pack_end(right, False, False, 0)
@@ -591,7 +593,8 @@ class Card(Gtk.EventBox):
         GLib.timeout_add(150, lambda: self.tick() and False)
 
     def on_seek(self, fraction, released):
-        self.time.set_text(clock(fraction * self.media.length))
+        if self.media.length:
+            self.time.set_text(clock(fraction * self.media.length))
         if released:
             self.media.seek_to(fraction * self.media.length)
 
@@ -628,6 +631,7 @@ class Card(Gtk.EventBox):
         if not self.seek.dragging:
             position = media.position
             self.seek.set((position or 0) / media.length if media.length else 0)
+            self.name.set_text("T" if media.length else "Time")  # beside a time there is only room for the letter
             self.time.set_text(clock(position) if media.length else "")
             self.total.set_text(clock(media.length) if media.length else "live" if playing else "-")
         if not self.vol.dragging:
