@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! KosmicPlayer's own settings window, for those who do not have Cosmic Plus.
+//! KosmicPlayer's own settings window, for those who do not have Kosmic.
 
 use cosmic::{
     Application, ApplicationExt, Core, Element,

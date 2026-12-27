@@ -7,13 +7,13 @@ cd "$(dirname "$0")"
 	echo "  sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 pulseaudio-utils" >&2
 	exit 1
 }
-[ "${1:-}" != --check ] || exit 0 # Cosmic Plus asks before it changes anything
+[ "${1:-}" != --check ] || exit 0 # Kosmic asks before it changes anything
 id=io.github.kogson.KosmicPlayer
 share=$HOME/.local/share app=$HOME/.local/share/kosmicplayer bin=$HOME/.local/bin units=$HOME/.config/systemd/user
 
-# Cosmic Plus has the same settings in its own window.
-plus=$share/cosmic-plus
-if [ -n "${COSMIC_PLUS:-}" ] || { [ -x "$plus/cosmic-plus" ] && grep -qx kosmicplayer "$plus/parts"; }; then
+# Kosmic has the same settings in its own window.
+kosmic=$share/kosmic
+if [ -n "${KOSMIC:-}" ] || { [ -x "$kosmic/kosmic" ] && grep -qx kosmicplayer "$kosmic/parts"; }; then
 	own_window=false
 else
 	own_window=true

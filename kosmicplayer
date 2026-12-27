@@ -109,7 +109,7 @@ def find_bar(folders=COSMIC):
         return ""
 
     for name in "Dock", "Panel":  # the button is in one of them, and COSMIC's upper bar is the likely one if not
-        if re.search(r"KosmicPlayer|CosmicPlus\.Player", read("plugins_wings") + read("plugins_center")):
+        if re.search(r"KosmicPlayer|Kosmic\.Player", read("plugins_wings") + read("plugins_center")):
             break
     top = "Top" in read("anchor")
     if not top and "Bottom" not in read("anchor"):

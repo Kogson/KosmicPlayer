@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The settings page of KosmicPlayer, the media popup of the bar. Its own window and Cosmic Plus show it.
+//! The settings page of KosmicPlayer, the media popup of the bar. Its own window and Kosmic show it.
 //! The popup watches the same settings and follows every change right away.
 
 use std::{
