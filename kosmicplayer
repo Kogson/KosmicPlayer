@@ -37,7 +37,7 @@ MPRIS = "org.mpris.MediaPlayer2"
 PLAYER = MPRIS + ".Player"
 COVER, RADIUS = 128, 10
 CELLS = 33  # of a bar; as many as fit between two times like 59:59
-VIDEO = 408, 230  # the same as in the browser script
+VIDEO = 408, 230  # the same as in the browser extension
 RATE = 30  # pictures a second at most; twice as many cost Firefox a quarter of a core and showed nothing new
 OPEN, CLOSE, SWITCH = 200, 150, 200  # how long the animations take, in milliseconds
 LETTERS = 24  # of title, artist and album that fit; longer ones run past
@@ -48,7 +48,10 @@ QUALITIES = 144, 240, 360, 480, 720, 1080
 SPOT = Path(GLib.get_user_cache_dir()) / "kosmicplayer-icon"
 # When each player last moved its position, written by the service kosmicplayer-clock.
 CLOCK = Path(GLib.get_user_runtime_dir()) / "kosmicplayer-clock"
-# The browser script for Violentmonkey that sends the picture of YouTube videos. It also holds the address to listen on.
+PORT = 27815  # the browser extension sends the picture of YouTube videos here
+EXTENSIONS = "moz-extension://", "chrome-extension://"
+# The old browser script for Violentmonkey, which has a secret address instead.
+# shortcut: both ways work, remove this one and the script once the extension is signed and installed
 SCRIPT = Path(GLib.get_user_data_dir()) / "kosmicplayer/kosmicplayer-video.user.js"
 # One file for each setting, written by the settings window.
 SETTINGS = Path(GLib.get_user_config_dir()) / "cosmic/io.github.kogson.KosmicPlayer/v1"
@@ -445,14 +448,14 @@ def fill(image, width, height):
 
 
 def receive_video(wants, show):
-    """Take video pictures from the browser script while the popup is open.
+    """Take video pictures from the browser extension while the popup is open.
 
     wants(title, position in seconds, state) tells whether to send pictures of this tab.
     """
     try:
         port, path = re.search(r"POPUP = .http://127\.0\.0\.1:(\d+)(/\w+)", SCRIPT.read_text()).groups()
     except (OSError, AttributeError):
-        return None  # not set up
+        port, path = PORT, None
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"  # one connection for all pictures
@@ -460,7 +463,9 @@ def receive_video(wants, show):
 
         def do_POST(self):
             size = int(self.headers.get("Content-Length") or 0)
-            if self.path != path or not 0 <= size <= 1_000_000:
+            # Browsers put the sender's address in "Origin", and websites cannot change it.
+            allowed = self.path == path or self.headers.get("Origin", "").startswith(EXTENSIONS)
+            if not allowed or not 0 <= size <= 1_000_000:
                 self.close_connection = True
                 self.answer(404)
                 return
@@ -468,7 +473,7 @@ def receive_video(wants, show):
             wanted = wants(unquote(self.headers["X-Title"]), float(self.headers["X-Position"]),
                            self.headers["X-State"])
             if wanted and data:
-                # The script sends the next picture after the answer, so this wait sets the pace.
+                # The extension sends the next picture after the answer, so this wait sets the pace.
                 time.sleep(max(0, Handler.at + 1 / RATE - time.monotonic()))
                 Handler.at = time.monotonic()
             if wanted and data and data != Handler.last:
@@ -939,7 +944,7 @@ if __name__ == "__main__":
         assert line.step() and line.at == line.turn - 1 and line.step() and line.at == -PAUSE  # around once, and again
         line.set_text("short")
         assert not line.timer and line.label.get_text() == "short"
-        # Only the browser script's secret address and the tab that is playing get through.
+        # Only browser extensions, the old browser script's secret address and the tab that is playing get through.
         SCRIPT, shown = Path(GLib.get_user_runtime_dir()) / "kosmicplayer-check", []
         SCRIPT.write_text('POPUP = "http://127.0.0.1:27816/secret"')
         assert receive_video(lambda *report: report == ("ä song", 1.5, "playing"), shown.append)
@@ -947,9 +952,10 @@ if __name__ == "__main__":
         chosen["quality"] = 720
         jpeg = wide.save_to_bufferv("jpeg", [], [])[1]
 
-        def post(path, title, data):
-            request = urllib.request.Request("http://127.0.0.1:27816" + path, data, 
-                                             {"X-Title": quote(title), "X-Position": "1.5", "X-State": "playing"})
+        def post(path, title, data, origin="https://www.youtube.com"):
+            request = urllib.request.Request("http://127.0.0.1:27816" + path, data,
+                                             {"X-Title": quote(title), "X-Position": "1.5", "X-State": "playing",
+                                              "Origin": origin})
             try:
                 with urllib.request.urlopen(request, timeout=2) as reply:
                     assert reply.headers["X-Limit"] == "720"
@@ -960,6 +966,10 @@ if __name__ == "__main__":
                 return 404  # it hung up instead of taking so much data
         assert (post("/secret", "ä song", b""), post("/secret", "ä song", b"broken"), post("/secret", "ä song", jpeg)) == (200,) * 3
         assert (post("/guess", "ä song", jpeg), post("/secret", "other", jpeg), post("/secret", "ä song", bytes(1_000_001))) == (404,) * 3
+        for origin in "moz-extension://1b2c", "chrome-extension://abc":
+            assert (post("/", "ä song", b"", origin), post("/", "other", b"", origin)) == (200, 404)
+        for origin in "https://moz-extension.example", "null", "http://127.0.0.1:27816", "":
+            assert post("/", "ä song", jpeg, origin) == 404
         while GLib.MainContext.default().iteration(False):
             pass
         assert len(shown) == 1
