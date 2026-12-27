@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -55,7 +56,8 @@ EXTENSIONS = "moz-extension://", "chrome-extension://"
 SCRIPT = Path(GLib.get_user_data_dir()) / "kosmicplayer/kosmicplayer-video.user.js"
 # One file for each setting, written by the settings window.
 SETTINGS = Path(GLib.get_user_config_dir()) / "cosmic/io.github.kogson.KosmicPlayer/v1"
-PANEL = Path(GLib.get_user_config_dir()) / "cosmic/com.system76.CosmicPanel.Panel/v1"
+# COSMIC's settings: what the user changed, then what they are otherwise.
+COSMIC = Path(GLib.get_user_config_dir()) / "cosmic", Path("/usr/share/cosmic")
 # shortcut: the other colours are copied from the "Steins Gate Ice" theme, edit them here if the theme changes
 CSS = Template("""
 window { background: transparent; }
@@ -95,21 +97,29 @@ def load(folder=SETTINGS):
 chosen = load()
 
 
-def bar_height(folder=PANEL):
-    """The bar with its gap to the screen edge. It cannot be measured, because it reserves no room when it can hide."""
+def find_bar(folders=COSMIC):
+    """Whether the bar with the player's button is at the top, and its height with the gap to the screen edge.
+    It cannot be measured, because it reserves no room when it can hide."""
     def read(key):
-        try:
-            return (folder / key).read_text()
-        except (OSError, ValueError):
-            return ""
+        for folder in folders:
+            try:
+                return (folder / f"com.system76.CosmicPanel.{name}/v1" / key).read_text()
+            except (OSError, ValueError):
+                pass
+        return ""
 
-    if "Bottom" not in read("anchor"):
-        return 0
+    for name in "Dock", "Panel":  # the button is in one of them, and COSMIC's upper bar is the likely one if not
+        if re.search(r"KosmicPlayer|CosmicPlus\.Player", read("plugins_wings") + read("plugins_center")):
+            break
+    top = "Top" in read("anchor")
+    if not top and "Bottom" not in read("anchor"):
+        return False, 0  # shortcut: a bar on the left or right gets no place of its own, add it if someone asks
     sizes = {"XS": 32, "S": 40, "M": 56, "L": 64, "XL": 80}  # the same as in COSMIC's panel_config.rs
     parts = re.findall(r"\b(XS|S|M|L|XL)\b|Custom\((\d+)\)",
                        " ".join(map(read, ("size", "size_wings", "size_center"))))
     gap = re.search(r"\d+", read("margin")) if "true" in read("anchor_gap") else None
-    return max([sizes.get(name) or int(own) // 4 * 4 for name, own in parts], default=64) + (int(gap[0]) if gap else 0)
+    height = max([sizes.get(size) or int(own) // 4 * 4 for size, own in parts], default=64)
+    return top, height + (int(gap[0]) if gap else 0)
 
 
 def css(look):
@@ -647,7 +657,8 @@ class Card(Gtk.EventBox):
         screen = self.get_display().get_monitor_at_window(window.get_window()).get_geometry()
         edge = GtkLayerShell.Edge
         left = screen.width - GtkLayerShell.get_margin(window, edge.RIGHT) - area.width
-        top = screen.height - GtkLayerShell.get_margin(window, edge.BOTTOM) - window.get_allocated_height()
+        top = GtkLayerShell.get_margin(window, edge.TOP) or (
+            screen.height - GtkLayerShell.get_margin(window, edge.BOTTOM) - window.get_allocated_height())
         light = screen.width * look["light"][0] - left, screen.height * look["light"][1] - top
         glint(cr, 0, 0, area.width, area.height, RADIUS, *light, look)
         return False
@@ -797,7 +808,8 @@ class Card(Gtk.EventBox):
 class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="io.github.kogson.KosmicPlayer.Popup")
-        self.window, self.card, self.spot, self.located, self.bar = None, None, 390, False, bar_height()
+        self.window, self.card, self.spot, self.located = None, None, 390, False
+        self.top, self.bar = find_bar()
         self.stay = "--stay" in sys.argv
 
     def do_activate(self):
@@ -816,10 +828,12 @@ class App(Gtk.Application):
         # keyboard. The card has its own window, shown after it and so above it: GTK needs a new drawing buffer for
         # every picture of a video, and one as large as the screen costs a third of a processor core.
         self.window = window = self.overlay(edge.TOP, edge.BOTTOM, edge.LEFT, edge.RIGHT)
-        self.popup = popup = self.overlay(edge.BOTTOM, edge.RIGHT)
+        self.edge = edge.TOP if self.top else edge.BOTTOM
+        self.popup = popup = self.overlay(self.edge, edge.RIGHT)
         popup.set_resizable(False)  # always as large as the card
         self.card = card = Card(Media())
-        self.sheet = sheet = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP)
+        slide = Gtk.RevealerTransitionType
+        self.sheet = sheet = Gtk.Revealer(transition_type=slide.SLIDE_DOWN if self.top else slide.SLIDE_UP)
         sheet.add(card)
         sheet.set_size_request(card.get_preferred_width()[1], 1)  # GTK makes an empty window 200 pixels tall
         popup.add(sheet)
@@ -858,7 +872,7 @@ class App(Gtk.Application):
             self.place()
 
     def reveal(self, show):
-        """Slide the card up from the bar, or back down and quit. Clicks and keys get through as soon as it closes."""
+        """Slide the card out of the bar, or back and quit. Clicks and keys get through as soon as it closes."""
         catch = show and not self.stay
         self.window.input_shape_combine_region(None if catch else cairo.Region())
         mode = GtkLayerShell.KeyboardMode
@@ -880,12 +894,13 @@ class App(Gtk.Application):
 
     def place(self):
         GtkLayerShell.set_margin(self.popup, GtkLayerShell.Edge.RIGHT, max(16, self.spot - self.half))
-        GtkLayerShell.set_margin(self.popup, GtkLayerShell.Edge.BOTTOM, self.bar + chosen["distance"])
+        GtkLayerShell.set_margin(self.popup, self.edge, self.bar + chosen["distance"])
 
     def on_enter(self, window, event):
         """The mouse position only arrives once it moves, right after the click on the bar icon."""
-        spot = round(window.get_allocated_width() - event.x)
-        on_bar = event.y > window.get_allocated_height() - self.bar
+        width = window.get_allocated_width()
+        spot = min(round(width - event.x), width - self.half - 16)  # the card stays on the screen
+        on_bar = event.y < self.bar if self.top else event.y > window.get_allocated_height() - self.bar
         # Less than half an icon away is the same spot, so the popup does not wander with every click.
         if not self.located and on_bar and abs(spot - self.spot) > 28:
             self.spot = spot
@@ -915,15 +930,30 @@ if __name__ == "__main__":
             for key, value in values.items():
                 (SETTINGS / key).write_text(value)
             assert load(SETTINGS) == result, values
+        for key in mine:
+            (SETTINGS / key).unlink()
+        both = SETTINGS / "user", SETTINGS / "system"
         bar = {"anchor": "Bottom", "size": "L", "size_wings": "Some((None, Some(Custom(76))))", "size_center": "None",
                "margin": "8", "anchor_gap": "true"}
-        for change, height in (({}, 84), ({"size_wings": "None"}, 72), ({"anchor_gap": "false"}, 76), ({"anchor": "Top"}, 0),
-                               ({"size": "XL", "size_wings": ""}, 88), ({"size": "", "size_wings": "", "margin": ""}, 64)):
-            for key, value in {**bar, **change}.items():
-                (SETTINGS / key).write_text(value)
-            assert bar_height(SETTINGS) == height, change
-        for key in {**mine, **bar}:
-            (SETTINGS / key).unlink()
+        usual = {"Panel": {"anchor": "Top", "size": "XS", "margin": "0", "anchor_gap": "false"},
+                 "Dock": {"anchor": "Bottom", "size": "M", "margin": "4", "anchor_gap": "true"}}
+        here = {"plugins_center": 'Some(["io.github.kogson.KosmicPlayer.Button"])'}
+        for change, result in (
+                ({}, (True, 32)), ({"Panel": here}, (True, 32)), ({"Dock": here}, (False, 60)), ({"Panel": bar}, (False, 84)),
+                ({"Panel": {**bar, "size_wings": "None"}}, (False, 72)),
+                ({"Panel": {**bar, "anchor_gap": "false"}}, (False, 76)),
+                ({"Panel": {**bar, "anchor": "Top"}}, (True, 84)), ({"Panel": {**bar, "anchor": "Left"}}, (False, 0)),
+                ({"Panel": {**bar, "size": "XL", "size_wings": ""}}, (False, 88)),
+                ({"Panel": {**bar, "size": "", "size_wings": "", "margin": ""}}, (False, 64))):
+            for folder, bars in zip(both, (change, usual)):
+                for name, values in bars.items():
+                    place = folder / f"com.system76.CosmicPanel.{name}/v1"
+                    place.mkdir(parents=True)
+                    for key, value in values.items():
+                        (place / key).write_text(value)
+            assert find_bar(both) == result, change
+            for folder in both:
+                shutil.rmtree(folder, ignore_errors=True)
         SETTINGS.rmdir()
         strips = rounded(5, 5, 60, 40, RADIUS)
         assert sorted(y for _, top, _, h in strips for y in range(top, top + h)) == list(range(5, 45))  # no gap, no overlap
