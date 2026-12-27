@@ -13,7 +13,9 @@ use cosmic::{
     app::Task,
     cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry},
     cosmic_theme::palette::{FromColor, Srgb},
-    iced::{Alignment, Color, Length, futures::channel::oneshot, widget::text::Wrapping},
+    iced::{
+        Alignment, Color, Length, Subscription, futures::channel::oneshot, widget::text::Wrapping,
+    },
     widget::{
         self,
         color_picker::{ColorPickerModel, ColorPickerUpdate, color_button},
@@ -77,6 +79,8 @@ pub enum Message {
     ShowPicker(bool),
     Picker(ColorPickerUpdate),
     Save,
+    /// The settings on the disk are different now, maybe from another window.
+    Changed,
     Player,
     PlayerClosed,
 }
@@ -208,6 +212,18 @@ impl Page {
                 self.save();
                 Task::none()
             }
+            Message::Changed => {
+                if !self.save_pending
+                    && let Some(config) = &self.config
+                {
+                    let look = Look::get_entry(config).unwrap_or_else(|(_broken, look)| look);
+                    if look.accent != self.look.accent {
+                        self.picker = picker(look.color());
+                    }
+                    self.look = look;
+                }
+                Task::none()
+            }
             Message::Player if self.player_open => {
                 self.player = None;
                 Task::none()
@@ -222,6 +238,12 @@ impl Page {
                 Task::none()
             }
         }
+    }
+
+    /// Follows what another window changes.
+    pub fn subscription(&self) -> Subscription<Message> {
+        cosmic_config::config_subscription::<_, Look>(APP_ID, APP_ID.into(), Look::VERSION)
+            .map(|_| Message::Changed)
     }
 
     /// Call this before the window closes.
@@ -377,6 +399,30 @@ mod tests {
         assert_eq!(mine.accent, "#0120FF");
         mine.write_entry(&config).unwrap();
         assert_eq!(Look::get_entry(&config).unwrap(), mine);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_changes() {
+        let folder = std::env::temp_dir().join(format!("kosmicplayer-two-{}", std::process::id()));
+        let window = || Page {
+            config: cosmic_config::Config::with_custom_path(APP_ID, 1, folder.clone()).ok(),
+            look: Look::default(),
+            ..Page::new()
+        };
+        let (mut one, mut two) = (window(), window());
+        let _ = one.update(one.set(|look, pixels| look.distance = pixels)(20));
+        let _ = one.update(Message::Save);
+        let _ = two.update(Message::Changed);
+        let _ = two.update(two.set(|look, accent: &str| look.accent = accent.into())(
+            "#FF0000",
+        ));
+        let _ = two.update(Message::Changed);
+        assert_eq!(two.look.accent, "#FF0000", "what is not saved yet stays");
+        let _ = two.update(Message::Save);
+        let _ = one.update(Message::Changed);
+        assert_eq!((one.look.distance, &*one.look.accent), (20, "#FF0000"));
+        assert_eq!(one.look, two.look);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

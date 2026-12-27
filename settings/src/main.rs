@@ -5,7 +5,7 @@
 use cosmic::{
     Application, ApplicationExt, Core, Element,
     app::{Settings, Task},
-    iced::{Limits, Size},
+    iced::{Limits, Size, Subscription},
 };
 use kosmicplayer_settings::{APP_ID, Message, Page};
 
@@ -48,6 +48,10 @@ impl Application for App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         self.page.update(message)
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        self.page.subscription()
     }
 
     fn on_app_exit(&mut self) -> Option<Message> {
