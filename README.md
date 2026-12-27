@@ -40,6 +40,10 @@ The older way still works in Firefox: the add-on Violentmonkey with the browser 
 script straight from this folder: `install.sh` puts a secret into its own copy, and that must not get into git. Use only one
 of the two at a time.
 
+## Remove
+
+    ~/.local/share/kosmicplayer/remove.sh
+
 ## Parts
 
 | File | What it does |

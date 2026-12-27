@@ -15,6 +15,8 @@ if [ -n "${COSMIC_PLUS:-}" ] || { [ -x "$plus/cosmic-plus" ] && grep -qx kosmicp
 	own_window=false
 else
 	own_window=true
+fi
+if $own_window && [ -z "${BUILT:-}" ]; then # a ready-made download brings the window along
 	command -v cargo >/dev/null || {
 		echo "The settings window has to be built, and that needs Rust. Get it from https://rustup.rs" >&2
 		exit 1
@@ -24,7 +26,7 @@ fi
 
 mkdir -p "$app" "$bin" "$share/applications" "$units"
 
-install -m755 kosmicplayer kosmicplayer-clock "$app"
+install -m755 kosmicplayer kosmicplayer-clock remove.sh "$app"
 install -m644 glint.py "$app"
 ln -sf "$app/kosmicplayer" "$app/kosmicplayer-clock" "$bin"
 
@@ -40,7 +42,7 @@ for file in "$id.Popup.desktop" "$id.Button.desktop"; do
 	sed "s|@HOME@|$HOME|" "$file" >"$share/applications/$file"
 done
 if $own_window; then
-	install -m755 "${CARGO_TARGET_DIR:-settings/target}/release/kosmicplayer-settings" "$app"
+	install -m755 "${BUILT:-${CARGO_TARGET_DIR:-settings/target}/release}/kosmicplayer-settings" "$app"
 	sed "s|@HOME@|$HOME|" "$id.desktop" >"$share/applications/$id.desktop"
 	install -Dm644 -t "$share/icons/hicolor/scalable/apps" "$id.svg"
 fi
