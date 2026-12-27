@@ -310,7 +310,7 @@ impl Page {
             .title("YouTube")
             .add(
                 settings::item::builder("Show video")
-                    .description("Needs the browser script in Firefox")
+                    .description("Needs KosmicPlayer's browser extension")
                     .toggler(look.video, self.set(|look, on| look.video = on)),
             )
             .add(

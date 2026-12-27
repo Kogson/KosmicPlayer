@@ -50,4 +50,8 @@ systemctl --user enable kosmicplayer-clock
 systemctl --user restart kosmicplayer-clock
 
 echo "Installed."
-[ "$before" = "$(cksum "$script")" ] || echo "The browser script is new or changed: install it in Firefox, see README.md."
+if [ -z "$before" ]; then
+	echo "For YouTube's picture, your browser needs KosmicPlayer's extension, see README.md."
+elif [ "$before" != "$(cksum "$script")" ]; then
+	echo "The older browser script changed. If you still use it, install it in Firefox again, see README.md."
+fi
