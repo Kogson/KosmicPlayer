@@ -1,0 +1,29 @@
+{
+  "slug": "kosmicplayer",
+  "categories": [
+    "photos-music-videos"
+  ],
+  "summary": {
+    "en-US": "Shows the YouTube video that is playing in KosmicPlayer, the media popup for the COSMIC desktop on Linux, and limits its quality. Needs KosmicPlayer."
+  },
+  "description": {
+    "en-US": "This extension belongs to KosmicPlayer, a media popup for the bar of the COSMIC desktop on Linux. It does nothing on its own: get KosmicPlayer first at https://github.com/Kogson/KosmicPlayer\n\nWhat it does on YouTube and YouTube Music:\n- While you have the player open, it shows the live picture of the video that is playing, also when its tab is in the background.\n- It tells the player the true position of the video.\n- It keeps YouTube at or below the quality you picked in KosmicPlayer's settings, also after you close the player. It starts with that once you have opened the player while a video plays. A quality you pick in YouTube's own menu stays for that video.\n\nWhat it sends:\nThe title, the position and the state (playing, paused or loading) of the video, and its picture while the player is open. All of that only goes to KosmicPlayer on your own computer (127.0.0.1) and never over the internet. Nothing is collected or stored, except for the quality you picked.\n\nThis extension is not affiliated with YouTube, Google or System76. The film in the picture is Big Buck Bunny by the Blender Foundation, CC BY 3.0."
+  },
+  "homepage": {
+    "en-US": "https://github.com/Kogson/KosmicPlayer"
+  },
+  "support_url": {
+    "en-US": "https://github.com/Kogson/KosmicPlayer/issues"
+  },
+  "tags": [
+    "youtube",
+    "music"
+  ],
+  "version": {
+    "license": "GPL-3.0-only",
+    "compatibility": [
+      "firefox"
+    ],
+    "approval_notes": "The extension talks to the KosmicPlayer app, which runs on the COSMIC desktop (Linux). To test without it, save the following as player.py, run it with python3 and play a video on https://www.youtube.com. It pretends to be the app: it prints the title, position and state, saves the latest picture as video.jpg and limits YouTube to 360p.\n\nfrom http.server import BaseHTTPRequestHandler, HTTPServer\nfrom urllib.parse import unquote\nclass Player(BaseHTTPRequestHandler):\n    def do_POST(self):\n        picture = self.rfile.read(int(self.headers.get('Content-Length') or 0))\n        print(unquote(self.headers['X-Title']), self.headers['X-Position'], self.headers['X-State'], len(picture))\n        if picture:\n            open('video.jpg', 'wb').write(picture)\n        self.send_response(200)\n        self.send_header('Content-Length', '0')\n        self.send_header('X-Limit', '360')\n        self.end_headers()\nHTTPServer(('127.0.0.1', 27815), Player).serve_forever()\n\nThe app only accepts requests whose Origin is an extension, so websites cannot use it. quality.js runs in the page's world because it needs YouTube's own player functions (setPlaybackQualityRange). The code is not minified or generated. Source: https://github.com/Kogson/KosmicPlayer/tree/main/extension"
+  }
+}

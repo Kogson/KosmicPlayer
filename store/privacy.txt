@@ -1,0 +1,3 @@
+While a video plays on YouTube or YouTube Music, this extension sends its title, position and state to the KosmicPlayer app on the same computer, at the address 127.0.0.1. While the KosmicPlayer popup is open, it also sends small pictures of the video. The app shows them and does not store them.
+
+Nothing is sent over the internet, to the developer or to anybody else. The only thing the extension stores is the video quality picked in KosmicPlayer's settings, in Firefox's storage for extensions. Removing the extension deletes it.

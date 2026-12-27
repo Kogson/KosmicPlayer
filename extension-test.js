@@ -30,7 +30,7 @@ function page(stored = {}) {
     CustomEvent: class { constructor(type, { detail }) { Object.assign(this, { type, detail }); } },
     setInterval: call => { tick = call; },
     chrome: {
-      storage: { local: { get: async usual => ({ ...usual, ...stored }), set: async values => Object.assign(stored, values) } },
+      storage: { local: { get: async () => ({ ...stored }), set: async values => Object.assign(stored, values) } },
       runtime: { sendMessage: async message => {
         sent.push(message);
         return answer && { ...answer, wanted: answer.wanted > 0 && answer.wanted-- > 0 };
@@ -51,8 +51,10 @@ function page(stored = {}) {
 (async () => {
   const youtube = page();
   await youtube.run();
-  assert.equal(youtube.height(), 480, "480 without the player");
+  assert.deepEqual([youtube.height(), youtube.asked()], [1080, 0], "YouTube stays alone until there is a player");
   assert(youtube.sent.length === 20 && youtube.sent.every(message => !message.picture), "no pictures without the player");
+  await youtube.run({ limit: 480 });
+  assert.equal(youtube.height(), 480, "limited by the player");
   await youtube.run({ limit: 1080 });
   assert.equal(youtube.height(), 1080, "goes up while the video plays");
   assert.equal(youtube.stored.limit, 1080);

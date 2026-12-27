@@ -3,9 +3,9 @@ const WIDTH = 408, HEIGHT = 230; // the same as in the popup
 const LIMITS = [144, 240, 360, 480, 720, 1080];
 const canvas = document.createElement("canvas"), pen = canvas.getContext("2d");
 let busy = false, latest, clock = -1, movedAt = 0;
-// The most that YouTube may load, from KosmicPlayer's settings.
-let limit = 480;
-chrome.storage.local.get({ limit }).then(saved => { limit = saved.limit; });
+// The most that YouTube may load, from KosmicPlayer's settings. Nothing is limited before the player was open once.
+let limit;
+chrome.storage.local.get("limit").then(saved => { limit ??= saved.limit; });
 
 // The video you hear, or the one that played last, so the tab keeps reporting while the next song still loads.
 function findVideo() {
@@ -77,7 +77,7 @@ setInterval(() => {
   const video = findVideo();
   if (!video) return;
   // quality.js hears this. It is a script of its own because only that way it can use YouTube's functions.
-  video.dispatchEvent(new CustomEvent("kosmicplayer-limit", { bubbles: true, detail: limit }));
+  if (limit) video.dispatchEvent(new CustomEvent("kosmicplayer-limit", { bubbles: true, detail: limit }));
   if (busy) return;
   busy = true;
   show(video).catch(() => {}).finally(() => { busy = false; }); // fails after the extension was updated or removed
