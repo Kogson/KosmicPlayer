@@ -2,10 +2,12 @@
 # Installs or updates KosmicPlayer for the current user. Running it again keeps the browser script's secret.
 set -eu
 cd "$(dirname "$0")"
-/usr/bin/python3 -c 'import cairo, gi; gi.require_version("GtkLayerShell", "0.1")' && command -v pactl >/dev/null || {
-	echo "Missing packages. Run: sudo apt install python3-gi-cairo gir1.2-gtklayershell-0.1 pulseaudio-utils" >&2
+/usr/bin/python3 -c 'import cairo, gi; gi.require_version("Gtk", "3.0"); gi.require_version("GtkLayerShell", "0.1")' 2>/dev/null && command -v pactl >/dev/null || {
+	echo "KosmicPlayer needs some packages first:" >&2
+	echo "  sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 pulseaudio-utils" >&2
 	exit 1
 }
+[ "${1:-}" != --check ] || exit 0 # Cosmic Plus asks before it changes anything
 id=io.github.kogson.KosmicPlayer
 share=$HOME/.local/share app=$HOME/.local/share/kosmicplayer bin=$HOME/.local/bin units=$HOME/.config/systemd/user
 
