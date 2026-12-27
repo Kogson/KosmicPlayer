@@ -6,18 +6,25 @@ cd "$(dirname "$0")"
 	echo "Missing packages. Run: sudo apt install python3-gi-cairo gir1.2-gtklayershell-0.1 pulseaudio-utils" >&2
 	exit 1
 }
-command -v cargo >/dev/null || {
-	echo "The settings window has to be built, and that needs Rust. Get it from https://rustup.rs" >&2
-	exit 1
-}
-cargo build --release --locked --manifest-path settings/Cargo.toml
-built=${CARGO_TARGET_DIR:-settings/target}/release/kosmicplayer-settings
-
 id=io.github.kogson.KosmicPlayer
 share=$HOME/.local/share app=$HOME/.local/share/kosmicplayer bin=$HOME/.local/bin units=$HOME/.config/systemd/user
+
+# Cosmic Plus has the same settings in its own window.
+plus=$share/cosmic-plus
+if [ -n "${COSMIC_PLUS:-}" ] || { [ -x "$plus/cosmic-plus" ] && grep -qx kosmicplayer "$plus/parts"; }; then
+	own_window=false
+else
+	own_window=true
+	command -v cargo >/dev/null || {
+		echo "The settings window has to be built, and that needs Rust. Get it from https://rustup.rs" >&2
+		exit 1
+	}
+	cargo build --release --locked --manifest-path settings/Cargo.toml
+fi
+
 mkdir -p "$app" "$bin" "$share/applications" "$units"
 
-install -m755 kosmicplayer kosmicplayer-clock "$built" "$app"
+install -m755 kosmicplayer kosmicplayer-clock "$app"
 install -m644 glint.py "$app"
 ln -sf "$app/kosmicplayer" "$app/kosmicplayer-clock" "$bin"
 
@@ -29,10 +36,14 @@ before=$(cksum "$script" 2>/dev/null || true)
 (umask 077; sed "s|/SECRET\"|/$secret\"|" kosmicplayer-video.user.js >"$script.new")
 mv "$script.new" "$script"
 
-for file in "$id"*.desktop; do
+for file in "$id.Popup.desktop" "$id.Button.desktop"; do
 	sed "s|@HOME@|$HOME|" "$file" >"$share/applications/$file"
 done
-install -Dm644 -t "$share/icons/hicolor/scalable/apps" "$id.svg"
+if $own_window; then
+	install -m755 "${CARGO_TARGET_DIR:-settings/target}/release/kosmicplayer-settings" "$app"
+	sed "s|@HOME@|$HOME|" "$id.desktop" >"$share/applications/$id.desktop"
+	install -Dm644 -t "$share/icons/hicolor/scalable/apps" "$id.svg"
+fi
 install -m644 kosmicplayer-clock.service "$units"
 systemctl --user daemon-reload
 systemctl --user enable kosmicplayer-clock

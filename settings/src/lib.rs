@@ -13,7 +13,7 @@ use cosmic::{
     app::Task,
     cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry},
     cosmic_theme::palette::{FromColor, Srgb},
-    iced::{Alignment, Color, Length, futures::channel::oneshot},
+    iced::{Alignment, Color, Length, futures::channel::oneshot, widget::text::Wrapping},
     widget::{
         self,
         color_picker::{ColorPickerModel, ColorPickerUpdate, color_button},
@@ -248,8 +248,12 @@ impl Page {
         let space = cosmic::theme::spacing();
         let value = |slider: Element<'static, Message>, text: String| {
             widget::row::with_capacity(2)
-                .push(widget::container(slider).width(Length::Fixed(180.0)))
-                .push(widget::text::body(text).width(Length::Fixed(60.0)))
+                .push(widget::container(slider).width(Length::Fixed(160.0)))
+                .push(
+                    widget::text::body(text)
+                        .wrapping(Wrapping::None)
+                        .width(Length::Fixed(60.0)),
+                )
                 .align_y(Alignment::Center)
                 .spacing(space.space_xs)
         };
