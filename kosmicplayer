@@ -1,9 +1,13 @@
 #!/usr/bin/python3
-"""Terminal-style media popup for the COSMIC bar. Running it again closes it.
+"""KosmicPlayer: terminal-style media popup for the COSMIC bar. Running it again closes it.
+
+It follows what is changed in its settings window, kosmicplayer-settings. That one starts it with --stay, so that it
+stays open beside the window until its input ends.
 
 Keys: space play/pause, n/p next/previous, left/right seek, up/down volume, v or a click on the
 picture switches between video and title, q or Esc quit.
 """
+import colorsys
 import ctypes
 import json
 import math
@@ -16,6 +20,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from string import Template
 from urllib.parse import quote, unquote
 
 import cairo
@@ -38,28 +43,80 @@ OPEN, CLOSE, SWITCH = 200, 150, 200  # how long the animations take, in millisec
 LETTERS = 24  # of title, artist and album that fit; longer ones run past
 STEP, PAUSE = 25, 80  # milliseconds for each pixel they move, and how many of these steps they rest at the start
 GAP = "   ·   "  # between the end and the start that follows it
-BAR = 84  # height of the bar (76, the custom size of its right side) plus its gap to the screen edge
+QUALITIES = 144, 240, 360, 480, 720, 1080
 # Where the bar icon was last clicked, as a distance from the right screen edge.
-SPOT = Path(GLib.get_user_cache_dir()) / "now-playing-icon"
-# When each player last moved its position, written by the service now-playing-clock.
-CLOCK = Path(GLib.get_user_runtime_dir()) / "now-playing-clock"
+SPOT = Path(GLib.get_user_cache_dir()) / "kosmicplayer-icon"
+# When each player last moved its position, written by the service kosmicplayer-clock.
+CLOCK = Path(GLib.get_user_runtime_dir()) / "kosmicplayer-clock"
 # The browser script for Violentmonkey that sends the picture of YouTube videos. It also holds the address to listen on.
-SCRIPT = Path(GLib.get_user_data_dir()) / "now-playing/now-playing-video.user.js"
-# shortcut: colours copied from the "Steins Gate Ice" theme, edit them here if the theme changes
-CSS = b"""
+SCRIPT = Path(GLib.get_user_data_dir()) / "kosmicplayer/kosmicplayer-video.user.js"
+# One file for each setting, written by the settings window.
+SETTINGS = Path(GLib.get_user_config_dir()) / "cosmic/io.github.kogson.KosmicPlayer/v1"
+PANEL = Path(GLib.get_user_config_dir()) / "cosmic/com.system76.CosmicPanel.Panel/v1"
+# shortcut: the other colours are copied from the "Steins Gate Ice" theme, edit them here if the theme changes
+CSS = Template("""
 window { background: transparent; }
-#card { background: #0A0E1A; border: 1px solid #4DA6FF; border-radius: 10px; }
-#card.frosted { background: rgba(10, 14, 26, 0.46); }  /* the terminal's: same navy, same see-through */
+#card { background: #0A0E1A; border: 1px solid $line; border-radius: 10px; }
+#card.frosted { background: rgba(10, 14, 26, $solid); }  /* the terminal's navy */
 #card * { font-family: "DejaVu Sans Mono", monospace; font-size: 13px; color: #E6EAF2; }
-#card .accent { color: #8FC7FF; }
+#card .accent { color: $accent; }
 #card .dim { color: #8A93A8; }
 #card .loading { background: rgba(10, 14, 26, 0.85); border: 1px solid #2A3654; padding: 6px 12px; }
 #cover { border: 1px solid #2A3654; }
 #card undershoot, #card overshoot { background: none; }  /* no lines where a long title is cut off */
 #card button { background: none; border: none; box-shadow: none; padding: 4px 8px; border-radius: 4px; }
-#card button:hover, #card button:focus { background: #8FC7FF; }
-#card button:hover *, #card button:focus * { color: #0A0E1A; }
-"""
+#card button:hover, #card button:focus { background: $accent; }
+#card button:hover *, #card button:focus * { color: $on_accent; }
+""")
+
+
+def load(folder=SETTINGS):
+    """The settings, with the default for whatever is missing or broken."""
+    def read(key, default, fits=lambda _: True):
+        try:
+            value = json.loads((folder / key).read_text())
+        except (OSError, ValueError):
+            return default
+        return value if type(value) is type(default) and fits(value) else default
+
+    return {
+        "accent": read("accent", "#8FC7FF", re.compile("#[0-9A-Fa-f]{6}").fullmatch),
+        "see_through": read("see_through", 0.54, lambda part: 0 <= part <= 1),
+        "animations": read("animations", True),
+        "video": read("video", True),
+        "quality": read("quality", 480, QUALITIES.__contains__),
+        "distance": read("distance", 8, range(201).__contains__),
+    }
+
+
+chosen = load()
+
+
+def bar_height(folder=PANEL):
+    """The bar with its gap to the screen edge. It cannot be measured, because it reserves no room when it can hide."""
+    def read(key):
+        try:
+            return (folder / key).read_text()
+        except (OSError, ValueError):
+            return ""
+
+    if "Bottom" not in read("anchor"):
+        return 0
+    sizes = {"XS": 32, "S": 40, "M": 56, "L": 64, "XL": 80}  # the same as in COSMIC's panel_config.rs
+    parts = re.findall(r"\b(XS|S|M|L|XL)\b|Custom\((\d+)\)",
+                       " ".join(map(read, ("size", "size_wings", "size_center"))))
+    gap = re.search(r"\d+", read("margin")) if "true" in read("anchor_gap") else None
+    return max([sizes.get(name) or int(own) // 4 * 4 for name, own in parts], default=64) + (int(gap[0]) if gap else 0)
+
+
+def css(look):
+    rgb = [int(look["accent"][at:at + 2], 16) / 255 for at in (1, 3, 5)]
+    hue, light, strength = colorsys.rgb_to_hls(*rgb)
+    # A little darker: the accent itself looks white in a line this thin.
+    line = "".join(f"{round(part * 255):02X}" for part in colorsys.hls_to_rgb(hue, light * 332 / 398, strength))
+    bright = 0.3 * rgb[0] + 0.59 * rgb[1] + 0.11 * rgb[2] > 0.45
+    return CSS.substitute(accent=look["accent"], line="#" + line, solid=round(1 - look["see_through"], 2),
+                          on_accent="#0A0E1A" if bright else "#E6EAF2").encode()
 
 
 def clock(us):
@@ -91,20 +148,21 @@ class Scroll(Gtk.ScrolledWindow):
     def __init__(self):
         super().__init__(can_focus=False)
         self.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
-        self.text, self.label, self.timer, self.at, self.turn = None, label(), 0, 0, 0
+        self.shown, self.label, self.timer, self.at, self.turn = None, label(), 0, 0, 0
         self.add(self.label)
 
     def width(self, text):
         return self.label.create_pango_layout(text).get_pixel_size()[0]
 
     def set_text(self, text):
-        if text == self.text:
+        animated = self.get_settings().props.gtk_enable_animations
+        if (text, animated) == self.shown:
             return
-        self.text = text
+        self.shown = text, animated
         if self.timer:
             GLib.source_remove(self.timer)
             self.timer = 0
-        moves = self.width(text) > self.width("0" * LETTERS) and self.get_settings().props.gtk_enable_animations
+        moves = self.width(text) > self.width("0" * LETTERS) and animated
         self.label.set_text(text + GAP + text if moves else text)
         self.label.get_accessible().set_name(text)
         self.label.set_ellipsize(Pango.EllipsizeMode.NONE if moves else Pango.EllipsizeMode.END)
@@ -424,6 +482,7 @@ def receive_video(wants, show):
         def answer(self, status):
             self.send_response(status)
             self.send_header("Content-Length", "0")
+            self.send_header("X-Limit", str(chosen["quality"]))
             self.end_headers()
 
         def log_message(self, *_):
@@ -533,7 +592,7 @@ class Card(Gtk.EventBox):
         """The video for YouTube, even while it loads. The title for everything else, or if the script is missing."""
         now, media = time.monotonic(), self.media
         _title, _position, state, at = media.seen
-        video = "youtube.com/" in media.meta.get("xesam:url", "") and (at > 0 or now - self.opened < 5)
+        video = chosen["video"] and "youtube.com/" in media.meta.get("xesam:url", "") and (at > 0 or now - self.opened < 5)
         if not video and self.poster and self.picture is not self.poster:
             self.set_picture(self.poster)
         # Firefox calls a new video paused while it loads. While the whole page loads, the script does not report.
@@ -560,7 +619,7 @@ class Card(Gtk.EventBox):
         if not title or title != self.media.meta.get("xesam:title"):
             return False
         self.media.seen = title, position, state, time.monotonic()
-        return self.wide is not False
+        return chosen["video"] and self.wide is not False
 
     def button(self, text, name, method):
         widget = Gtk.Button(label=text, can_focus=False, tooltip_text=name)
@@ -615,7 +674,7 @@ class Card(Gtk.EventBox):
         self.server = self.server or receive_video(self.wants, self.show_frame)  # again if the address was taken
         self.ticks += 1
         who = media.identity.lower() or "none"
-        self.command = f"❯ now-playing --from {who} "
+        self.command = f"❯ kosmicplayer --from {who} "
         self.show_prompt()
         playing = media.props.get("PlaybackStatus") == "Playing"
         artists = (meta or {}).get("xesam:artist") or []
@@ -730,22 +789,23 @@ class Card(Gtk.EventBox):
         return True
 
 
-def style():
-    provider = Gtk.CssProvider()
-    provider.load_from_data(CSS)
-    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER)
-
-
 class App(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id="local.kogson.NowPlaying")
-        self.window, self.card, self.spot, self.located = None, None, 390, False
+        super().__init__(application_id="io.github.kogson.KosmicPlayer.Popup")
+        self.window, self.card, self.spot, self.located, self.bar = None, None, 390, False, bar_height()
+        self.stay = "--stay" in sys.argv
 
     def do_activate(self):
         if self.window:  # started a second time: close, or open again if it was just closing
             self.reveal(not self.sheet.get_reveal_child())
             return
-        style()
+        self.style, system = Gtk.CssProvider(), Gtk.Settings.get_default()
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), self.style, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+        self.animated = system.props.gtk_enable_animations
+        self.follow()
+        SETTINGS.mkdir(parents=True, exist_ok=True)
+        self.monitor = Gio.File.new_for_path(str(SETTINGS)).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES)
+        self.monitor.connect("changed", self.follow)
         edge = GtkLayerShell.Edge
         # A see-through window over the whole screen, so a click anywhere outside the card closes it. It also has the
         # keyboard. The card has its own window, shown after it and so above it: GTK needs a new drawing buffer for
@@ -769,7 +829,6 @@ class App(Gtk.Application):
         except (OSError, ValueError):
             pass  # first run, start from the estimate
         self.place()
-        GtkLayerShell.set_margin(popup, edge.BOTTOM, BAR + 8)
         window.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK)
         window.connect("enter-notify-event", self.on_enter)
         window.connect("button-press-event", lambda *_: self.reveal(False))
@@ -777,13 +836,28 @@ class App(Gtk.Application):
         window.show()
         popup.show()
         self.reveal(True)
+        if self.stay:
+            GLib.io_add_watch(sys.stdin, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP,
+                              lambda *_: self.reveal(False))
         GLib.timeout_add(500, card.tick)
+
+    def follow(self, *_):
+        """Take over what was changed in the settings window."""
+        new = load()
+        if self.window and new == chosen:
+            return
+        chosen.update(new)
+        self.style.load_from_data(css(chosen))
+        Gtk.Settings.get_default().props.gtk_enable_animations = self.animated and chosen["animations"]
+        if self.window:
+            self.place()
 
     def reveal(self, show):
         """Slide the card up from the bar, or back down and quit. Clicks and keys get through as soon as it closes."""
-        self.window.input_shape_combine_region(None if show else cairo.Region())
+        catch = show and not self.stay
+        self.window.input_shape_combine_region(None if catch else cairo.Region())
         mode = GtkLayerShell.KeyboardMode
-        GtkLayerShell.set_keyboard_mode(self.window, mode.EXCLUSIVE if show else mode.NONE)
+        GtkLayerShell.set_keyboard_mode(self.window, mode.EXCLUSIVE if catch else mode.NONE)
         self.sheet.set_transition_duration(OPEN if show else CLOSE)
         self.sheet.set_reveal_child(show)
 
@@ -792,7 +866,7 @@ class App(Gtk.Application):
         window = Gtk.ApplicationWindow(application=self)
         window.set_visual(window.get_screen().get_rgba_visual())
         GtkLayerShell.init_for_window(window)
-        GtkLayerShell.set_namespace(window, "now-playing")
+        GtkLayerShell.set_namespace(window, "kosmicplayer")
         GtkLayerShell.set_layer(window, GtkLayerShell.Layer.OVERLAY)
         GtkLayerShell.set_exclusive_zone(window, -1)
         for edge in edges:
@@ -801,11 +875,12 @@ class App(Gtk.Application):
 
     def place(self):
         GtkLayerShell.set_margin(self.popup, GtkLayerShell.Edge.RIGHT, max(16, self.spot - self.half))
+        GtkLayerShell.set_margin(self.popup, GtkLayerShell.Edge.BOTTOM, self.bar + chosen["distance"])
 
     def on_enter(self, window, event):
         """The mouse position only arrives once it moves, right after the click on the bar icon."""
         spot = round(window.get_allocated_width() - event.x)
-        on_bar = event.y > window.get_allocated_height() - BAR
+        on_bar = event.y > window.get_allocated_height() - self.bar
         # Less than half an icon away is the same spot, so the popup does not wander with every click.
         if not self.located and on_bar and abs(spot - self.spot) > 28:
             self.spot = spot
@@ -819,6 +894,32 @@ if __name__ == "__main__":
         assert (clock(96_000_000), clock(3_725_000_000), clock(-5)) == ("1:36", "1:02:05", "0:00")
         assert clock(None) == "--:--"
         assert blocks(0) == "░" * CELLS and blocks(2) == "█" * CELLS and len(blocks(0.5)) == CELLS
+        SETTINGS = Path(GLib.get_user_runtime_dir()) / "kosmicplayer-settings-check"
+        usual = load(SETTINGS)  # there is no such folder yet
+        assert usual == {"accent": "#8FC7FF", "see_through": 0.54, "animations": True, "video": True, "quality": 480,
+                         "distance": 8}
+        for part in (b"color: #8FC7FF", b"1px solid #4DA6FF", b"rgba(10, 14, 26, 0.46)", b"* { color: #0A0E1A"):
+            assert part in css(usual), part
+        assert b"* { color: #E6EAF2" in css({**usual, "accent": "#102040"})  # readable on a dark color too
+        SETTINGS.mkdir()
+        mine = {"accent": '"#FF8800"', "see_through": "1.0", "animations": "false", "video": "false", "quality": "1080",
+                "distance": "0"}
+        for values, result in ((mine, {key: json.loads(value) for key, value in mine.items()}),
+                               (dict.fromkeys(mine, ""), usual), (dict.fromkeys(mine, "NaN"), usual),
+                               (dict.fromkeys(mine, "-1"), usual), (dict.fromkeys(mine, '"red"'), usual)):
+            for key, value in values.items():
+                (SETTINGS / key).write_text(value)
+            assert load(SETTINGS) == result, values
+        bar = {"anchor": "Bottom", "size": "L", "size_wings": "Some((None, Some(Custom(76))))", "size_center": "None",
+               "margin": "8", "anchor_gap": "true"}
+        for change, height in (({}, 84), ({"size_wings": "None"}, 72), ({"anchor_gap": "false"}, 76), ({"anchor": "Top"}, 0),
+                               ({"size": "XL", "size_wings": ""}, 88), ({"size": "", "size_wings": "", "margin": ""}, 64)):
+            for key, value in {**bar, **change}.items():
+                (SETTINGS / key).write_text(value)
+            assert bar_height(SETTINGS) == height, change
+        for key in {**mine, **bar}:
+            (SETTINGS / key).unlink()
+        SETTINGS.rmdir()
         strips = rounded(5, 5, 60, 40, RADIUS)
         assert sorted(y for _, top, _, h in strips for y in range(top, top + h)) == list(range(5, 45))  # no gap, no overlap
         assert all(5 <= x and x + w <= 65 and w > 40 for x, _, w, _ in strips)
@@ -839,17 +940,20 @@ if __name__ == "__main__":
         line.set_text("short")
         assert not line.timer and line.label.get_text() == "short"
         # Only the browser script's secret address and the tab that is playing get through.
-        SCRIPT, shown = Path(GLib.get_user_runtime_dir()) / "now-playing-check", []
+        SCRIPT, shown = Path(GLib.get_user_runtime_dir()) / "kosmicplayer-check", []
         SCRIPT.write_text('POPUP = "http://127.0.0.1:27816/secret"')
         assert receive_video(lambda *report: report == ("ä song", 1.5, "playing"), shown.append)
         SCRIPT.unlink()
+        chosen["quality"] = 720
         jpeg = wide.save_to_bufferv("jpeg", [], [])[1]
 
         def post(path, title, data):
             request = urllib.request.Request("http://127.0.0.1:27816" + path, data, 
                                              {"X-Title": quote(title), "X-Position": "1.5", "X-State": "playing"})
             try:
-                return urllib.request.urlopen(request, timeout=2).status
+                with urllib.request.urlopen(request, timeout=2) as reply:
+                    assert reply.headers["X-Limit"] == "720"
+                    return reply.status
             except urllib.error.HTTPError as error:
                 return error.code
             except OSError:

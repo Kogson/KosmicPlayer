@@ -24,7 +24,7 @@ them adjustable, and later becomes a page of the Cosmic Plus app, next to HolyGl
 
 "Reset to defaults" sets all of them back.
 
-- The popup measures the bar's height itself.
+- The popup takes the height of the bar from COSMIC's own settings.
 - The browser script learns the quality from the popup and remembers it. It has to be installed in Firefox once more;
   after that a new quality applies while the popup is open.
 

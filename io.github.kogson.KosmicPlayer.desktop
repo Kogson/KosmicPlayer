@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=KosmicPlayer
+Comment=Change the media popup of the bar
+Exec=@HOME@/.local/share/kosmicplayer/kosmicplayer-settings
+Icon=io.github.kogson.KosmicPlayer
+Categories=Settings;DesktopSettings;
+Keywords=media;music;player;popup;youtube;
+StartupWMClass=io.github.kogson.KosmicPlayer

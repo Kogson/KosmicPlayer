@@ -1,10 +1,10 @@
 [Unit]
-Description=Song position for the now-playing popup when Firefox does not report it
+Description=Song position for the kosmicplayer popup when Firefox does not report it
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-ExecStart=%h/.local/bin/now-playing-clock
+ExecStart=%h/.local/bin/kosmicplayer-clock
 Restart=on-failure
 RestartSec=2
 

@@ -1,7 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Now Playing
+Name=KosmicPlayer
 Comment=Terminal-style media popup
-Exec=env -u WAYLAND_SOCKET @HOME@/.local/bin/now-playing
+Exec=env -u WAYLAND_SOCKET @HOME@/.local/bin/kosmicplayer
 Icon=audio-x-generic-symbolic
 Terminal=false
+NoDisplay=true

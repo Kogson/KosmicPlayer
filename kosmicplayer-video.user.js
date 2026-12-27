@@ -1,19 +1,19 @@
 // ==UserScript==
 // @name        Now Playing video
-// @description Shows the YouTube video that is playing in the now-playing popup on this PC, and limits its quality
-// @version     6
+// @description Shows the YouTube video that is playing in KosmicPlayer on this PC, and limits its quality
+// @version     7
 // @match       https://www.youtube.com/*
 // @match       https://music.youtube.com/*
 // @noframes
 // @run-at      document-start
 // @inject-into content
 // @grant       GM_xmlhttpRequest
+// @grant       GM_getValue
+// @grant       GM_setValue
 // @connect     127.0.0.1
 // ==/UserScript==
+// The name is KosmicPlayer's old one: with another name, Firefox would run this script and the old one side by side.
 
-// The most that YouTube may load: 1080, 720, 480, 360, 240 or 144.
-// A quality picked in YouTube's own menu stays for that video.
-const LIMIT = 480;
 const LEVELS = [[1080, "hd1080"], [720, "hd720"], [480, "large"], [360, "medium"], [240, "small"], [144, "tiny"]];
 
 // The popup reads its address from this line. The last part is a secret, so other websites cannot send it pictures.
@@ -21,6 +21,8 @@ const POPUP = "http://127.0.0.1:27815/SECRET";
 const WIDTH = 408, HEIGHT = 230; // the same as in the popup
 const canvas = document.createElement("canvas"), pen = canvas.getContext("2d");
 let busy = false, latest, clock = -1, movedAt = 0;
+// The most that YouTube may load, from KosmicPlayer's settings. A quality picked in YouTube's own menu stays for that video.
+let limit = GM_getValue("limit", 480), fresh = false;
 let song = "", picked = false, tries = 0, triedAt = -Infinity;
 
 // YouTube starts the next song with its own idea of quality, so this looks again and again.
@@ -32,14 +34,23 @@ function limitQuality(video) {
   if (id !== song) [song, picked, tries, triedAt] = [id, false, 0, -Infinity];
   const now = performance.now();
   const size = Math.min(video.videoWidth, video.videoHeight); // upright videos are named after their width
-  if (size && size <= LIMIT) tries = 0; // it worked, and a repeated song may need it again
-  if (picked || size <= LIMIT || tries >= 5 || now - triedAt < 3000) return;
+  if (size && size <= limit) tries = 0; // it worked, and a repeated song may need it again
+  if (!fresh && (picked || size <= limit || tries >= 5 || now - triedAt < 3000)) return;
   const offered = player.getAvailableQualityLevels();
-  const level = LEVELS.find(([height, name]) => height <= LIMIT && offered.includes(name))?.[1];
+  const level = LEVELS.find(([height, name]) => height <= limit && offered.includes(name))?.[1];
   if (!level) return;
   player.setPlaybackQualityRange(level, level); // YouTube ignored a range from "tiny" up to this level
-  [tries, triedAt] = [tries + 1, now];
+  [fresh, tries, triedAt] = [false, tries + 1, now];
 }
+
+// The player tells its setting in every answer. A new one also counts for the video that is playing, up or down.
+function setLimit(headers) {
+  const next = Number(/^x-limit: *(\d+)/im.exec(headers)?.[1]);
+  if (next === limit || !LEVELS.some(([height]) => height === next)) return;
+  [limit, fresh, picked, tries, triedAt] = [next, true, false, 0, -Infinity];
+  GM_setValue("limit", next);
+}
+
 document.addEventListener("click", event => {
   if (event.isTrusted && event.target.closest?.(".ytp-settings-menu")) picked = true;
 }, true);
@@ -62,7 +73,7 @@ function state(video) {
 
 // Sharpens with the help of a blur: whatever stands out from the blurred picture stands out twice as much.
 function sharpener() {
-  const id = "now-playing-sharpener";
+  const id = "kosmicplayer-sharpener";
   if (!document.getElementById(id)) {
     const add = (parent, name, settings) => {
       const element = document.createElementNS("http://www.w3.org/2000/svg", name);
@@ -94,6 +105,7 @@ function send(video, picture) {
     anonymous: true,
     timeout: 3000,
     onload: reply => {
+      setLimit(reply.responseHeaders);
       const next = findVideo();
       if (reply.status !== 200 || !next || next.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return stop();
       if (picture && state(next) !== "playing") return stop();

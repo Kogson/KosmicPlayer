@@ -29,29 +29,29 @@ Violentmonkey.
 
 ### Task 1: New name
 
-- [ ] `git mv` the files, change names, texts and `install.sh`; `kosmicplayer --check` prints `ok`; no old name is left
+- [x] `git mv` the files, change names, texts and `install.sh`; `kosmicplayer --check` prints `ok`; no old name is left
   except the script's `@name`.
 
 ### Task 2: The popup follows the settings
 
-- [ ] Checks first in `--check`: `load(folder)` gives the defaults for a missing folder and for broken values;
+- [x] Checks first in `--check`: `load(folder)` gives the defaults for a missing folder and for broken values;
   `darker("#8FC7FF") == "#4DA6FF"`; the default `css()` has the colors from before.
-- [ ] `load(folder=SETTINGS) -> dict`, `css(look) -> bytes`, `Card.follow()`; a file monitor calls `App.follow()`.
-- [ ] The bar's height is measured with the see-through window before it covers the whole screen.
-- [ ] `--stay`: no window that catches clicks, and end of input closes the popup.
+- [x] `load(folder=SETTINGS) -> dict`, `css(look) -> bytes`, `Card.follow()`; a file monitor calls `App.follow()`.
+- [x] `bar_height()` reads the bar's height from COSMIC's settings; it reserves no room that could be measured.
+- [x] `--stay`: no window that catches clicks, and end of input closes the popup.
 
 ### Task 3: Quality from the settings
 
-- [ ] `script-test.js` runs the real script in node with a pretend player: 480 by default, follows `X-Limit` up and down,
+- [x] `script-test.js` runs the real script in node with a pretend player: 480 by default, follows `X-Limit` up and down,
   remembers it, a pick in YouTube's own menu still wins until the limit changes.
-- [ ] The popup answers with `X-Limit`; the script keeps it with `GM_setValue`.
+- [x] The popup answers with `X-Limit`; the script keeps it with `GM_setValue`.
 
 ### Task 4: Settings window
 
-- [ ] `settings/` crate `kosmicplayer-settings`, test: values are written so that the popup's `json` can read them.
-- [ ] Icon, launcher entry, and `install.sh` builds and installs it.
+- [x] `settings/` crate `kosmicplayer-settings`, test: values are written so that the popup's `json` can read them.
+- [x] Icon, launcher entry, and `install.sh` builds and installs it.
 
 ### Task 5: Try it
 
-- [ ] Sealed desktop: popup with default settings against the old one, pixel by pixel; live changes; "Open player".
-- [ ] Install here, with the old command still there until the next login; Cosmic Plus's submodule and bar button.
+- [x] Sealed desktop: popup with default settings against the old one, pixel by pixel; live changes; "Open player".
+- [x] Install here, with the old command still there until the next login; Cosmic Plus's submodule and bar button.

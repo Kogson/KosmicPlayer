@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Now Playing Button
+Name=KosmicPlayer Button
 Comment=Opens the media popup
-Exec=cosmic-panel-button local.kogson.NowPlaying
+Exec=cosmic-panel-button io.github.kogson.KosmicPlayer.Popup
 Icon=audio-x-generic-symbolic
 Terminal=false
 NoDisplay=true

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Notes when each media player last moved its position, for now-playing.
+"""Notes when each media player last moved its position, for kosmicplayer.
 
 Players announce that once, as a signal, so something has to listen before the popup is opened.
 """
@@ -9,7 +9,7 @@ import time
 
 from gi.repository import Gio, GLib
 
-FILE = os.path.join(GLib.get_user_runtime_dir(), "now-playing-clock")
+FILE = os.path.join(GLib.get_user_runtime_dir(), "kosmicplayer-clock")
 moved = {}
 
 
